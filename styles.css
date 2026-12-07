@@ -140,6 +140,7 @@ a:hover { text-decoration: underline; }
   padding: 20px 16px;
   display: flex;
   flex-direction: column;
+  justify-content: space-between; /* 👈 Pushes footer to the bottom */
   position: sticky;
   top: 0;
   height: 100vh;
@@ -208,6 +209,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0; /* 👈 Prevents it from being squished */
 }
 
 .status {
@@ -3324,4 +3326,10 @@ h3 { font-size: 15px; }
 .logistics-status-select:disabled {
   opacity: 0.5;
   cursor: wait;
+}
+
+@media print {
+  .sidebar, .toolbar, .chips, .ql-controls { display: none !important; }
+  .view { padding: 0 !important; }
+  .ql-list { border: none !important; box-shadow: none !important; }
 }
