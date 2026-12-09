@@ -94,20 +94,16 @@ function onOpen() {
 }
 
 function installTriggers() {
+  // Clear old triggers
   ScriptApp.getProjectTriggers().forEach(t => {
     if (t.getHandlerFunction() === 'processBulkJobs') {
       ScriptApp.deleteTrigger(t);
     }
   });
-
-  ScriptApp.newTrigger('processBulkJobs')
-    .timeBased()
-    .everyMinutes(CONFIG.BULK_TRIGGER_MINUTES)
-    .create();
-
+  
   SpreadsheetApp.getActiveSpreadsheet().toast(
-    'Triggers installed. Bulk jobs will run every ' + CONFIG.BULK_TRIGGER_MINUTES + ' minutes.',
-    'Setup Complete',
+    'Bulk triggers removed. The app now writes directly to source sheets.',
+    'Setup Updated',
     8
   );
 }
@@ -116,18 +112,14 @@ function buildCustomMenu() {
   const ui = SpreadsheetApp.getUi();
   ui.createMenu('⚙️ Workbook Tools')
     .addItem('Rebuild all checkboxes now', 'runManualCheckboxSetup')
-    .addItem('Sync Selected Vendors now', 'runManualVendorSync')
     .addSeparator()
     .addItem('Refresh budget_flat from Budget', 'extractBudgetToFlat')
-    .addItem('Run all bulk jobs now', 'runAllBulkJobsNow')
-    .addItem('Clear bulk job state', 'clearBulkJobState')
     .addSeparator()
     .addItem('1. Generate ALL Guest Invitations', 'generateInvites')
     .addItem('2. Generate Invite for Selected Row', 'generateInviteForSelectedRow')
-    .addItem('Generate Thank Yous (Email/WhatsApp)', 'generateThankYous')
+    .addItem('Generate Thank Yous (Gifts & Cash)', 'generateThankYous')
     .addItem('Send Post-Wedding Vendor Thank Yous', 'sendVendorThankYous')
     .addSeparator()
-    .addItem('Install automatic triggers', 'installTriggers')
     .addToUi();
 }
 
@@ -241,73 +233,9 @@ function applyRowFormattingForSheet(sheet, rowIndex) {
   }
 }
 
-function markVendorsDirty(e) {
-  PropertiesService.getScriptProperties().setProperty(CONFIG.PROP_KEYS.VENDOR_DIRTY, 'true');
-}
-
 // ============================================================
 // BULK JOBS & VENDOR SYNC
 // ============================================================
-
-function processBulkJobs() {
-  const props = PropertiesService.getScriptProperties();
-  const startTime = Date.now();
-  const TIME_BUDGET_MS = 4 * 60 * 1000;
-
-  try {
-    if (props.getProperty(CONFIG.PROP_KEYS.VENDOR_DIRTY) === 'true') {
-      if (Date.now() - startTime < TIME_BUDGET_MS) runVendorSync();
-    }
-  } catch (err) {
-    console.error('processBulkJobs error: ' + err.message);
-  }
-}
-
-function runVendorSync() {
-  const props = PropertiesService.getScriptProperties();
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const targetSheet = ss.getSheetByName('Selected Vendors');
-  if (!targetSheet) {
-    props.deleteProperty(CONFIG.PROP_KEYS.VENDOR_DIRTY);
-    return;
-  }
-
-  targetSheet.clearContents();
-  const sourceSheets = getAppConfig().filter(c => c.vendorKind).sort((a, b) => a.sortOrder - b.sortOrder).map(c => c.sheet);
-  const outputRows = [];
-
-  sourceSheets.forEach((sheetName, idx) => {
-    const sheet = ss.getSheetByName(sheetName);
-    if (!sheet) return;
-    const lastRow = sheet.getLastRow();
-    const lastCol = sheet.getLastColumn();
-    if (lastRow < 1 || lastCol < 1) return;
-
-    const data = sheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
-    let added = 0;
-    data.forEach(row => {
-      if (row.indexOf('Chosen/Approved') !== -1) {
-        outputRows.push(row);
-        added++;
-      }
-    });
-
-    if (added > 0 && idx < sourceSheets.length - 1) {
-      outputRows.push(new Array(lastCol).fill(''));
-    }
-  });
-
-  if (outputRows.length > 0) {
-    const maxCols = Math.max(...outputRows.map(r => r.length));
-    const padded = outputRows.map(r => {
-      const copy = r.slice();
-      while (copy.length < maxCols) copy.push('');
-      return copy;
-    });
-    targetSheet.getRange(1, 1, padded.length, maxCols).setValues(padded);
-  }
-  props.deleteProperty(CONFIG.PROP_KEYS.VENDOR_DIRTY);
-}
 
 function setupExistingData() {
   const start = Date.now();
@@ -700,7 +628,6 @@ function apiCreate(sheet, config, data) {
     insertAt = sheet.getLastRow();
   }
   
-  markAllDirty();
   if (sheet.getName() === BUDGET_FLAT_SHEET) createNewBudgetRow(sheet, insertAt, data);
   if (/Vendor Sourcing$/i.test(sheet.getName())) {
     try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
@@ -734,7 +661,6 @@ function apiUpdate(sheet, config, id, data, rowHint) {
   });
 
   applyRowFormattingForSheet(sheet, rowIndex);
-  markAllDirty();
   
   if (sheet.getName() === BUDGET_FLAT_SHEET) syncFlatToBudget(sheet, id);
   if (/Vendor Sourcing$/i.test(sheet.getName())) {
@@ -761,7 +687,6 @@ function apiDelete(sheet, config, id, rowHint) {
   }
   if (rowIndex === -1 || rowIndex > sheet.getLastRow()) return { error: 'not found' };
   sheet.deleteRow(rowIndex);
-  markAllDirty();
   return { ok: true };
 }
 
@@ -771,10 +696,6 @@ function findRowByKey(sheet, config, id) {
   const keys = sheet.getRange(config.dataStart, config.idColumn, lastRow - config.dataStart + 1, 1).getValues().flat();
   const idx = keys.findIndex(v => String(v) === String(id));
   return idx === -1 ? -1 : config.dataStart + idx;
-}
-
-function markAllDirty() {
-  PropertiesService.getScriptProperties().setProperty(CONFIG.PROP_KEYS.VENDOR_DIRTY, 'true');
 }
 
 // ============================================================
@@ -1233,52 +1154,59 @@ function sendVendorThankYous() {
   const nameCol = headers.findIndex(h => /Wedding Vendor\/Company|Name\/Company|Vendor|Vendor\/Company/i.test(h));
   const stageCol = headers.findIndex(h => /Stage of Communication|Stage/i.test(h));
   const emailCol = headers.findIndex(h => /^Email$/i.test(h));
+  const phoneCol = headers.findIndex(h => /Phone number|Phone numbers/i.test(h));
+  const methodCol = headers.findIndex(h => /Thank You Method/i.test(h));
   const thankedCol = headers.findIndex(h => /Vendor Thanked/i.test(h));
 
-  if (nameCol === -1 || stageCol === -1 || emailCol === -1 || thankedCol === -1) {
-    SpreadsheetApp.getUi().alert('Error: Missing a required column (Name, Stage, Email, or Vendor Thanked). Please check the sheet headers.');
+  if (nameCol === -1 || stageCol === -1 || phoneCol === -1 || thankedCol === -1) {
+    SpreadsheetApp.getUi().alert('Error: Missing a required column (Name, Stage, Phone, or Vendor Thanked).');
     return;
   }
 
   const data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
-  let totalSent = 0;
-  let totalSkipped = 0;
+  let emailsSent = 0;
+  let waLinks = 0;
 
   data.forEach((row, index) => {
     const name = String(row[nameCol]).trim();
     const stage = String(row[stageCol]).trim();
-    const email = String(row[emailCol]).trim();
+    const email = emailCol > -1 ? String(row[emailCol]).trim() : '';
+    const phone = phoneCol > -1 ? String(row[phoneCol]).replace(/\D/g, '') : '';
+    const method = methodCol > -1 ? String(row[methodCol]).toLowerCase().trim() : '';
     const alreadyThanked = String(row[thankedCol]).trim();
 
     const isChosen = stage && !stage.startsWith('Cut') && !['', 'Inquiries Made', 'Call Scheduled', 'Quote Received', 'Waiting on Final Proposal', 'Waiting for reply'].includes(stage);
 
-    if (isChosen && email && email.includes('@') && alreadyThanked !== 'Sent') {
-      const body = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; color: #333;">
-          <h2 style="color: #c9973f;">Dear ${name},</h2>
-          <p>We are writing to say a massive thank you for being a part of our wedding.</p>
-          <p>Your work on the day was absolutely incredible, and we are so grateful for the effort, time, and care you put into making our event special.</p>
-          <p>Thank you for helping us create memories we will cherish forever.</p>
-          <br>
-          <p>With love and gratitude,</p>
-          <p><b>${coupleNames}</b></p>
-        </div>
-      `;
+    if (isChosen && alreadyThanked === '') {
+      const message = `Dear ${name},\n\nWe are writing to say a massive thank you for being a part of our wedding.\n\nYour work on the day was absolutely incredible, and we are so grateful for the effort, time, and care you put into making our event special.\n\nThank you for helping us create memories we will cherish forever.\n\nWith love and gratitude,\n${coupleNames}`;
 
-      MailApp.sendEmail({
-        to: email,
-        subject: `Thank you from ${coupleNames}!`,
-        htmlBody: body
-      });
-
-      sheet.getRange(index + 2, thankedCol + 1).setValue('Sent');
-      totalSent++;
-    } else if (isChosen && !email) {
-      totalSkipped++;
+      if (method === 'whatsapp' || (!method && phone && !email)) {
+        if (phone) {
+          const intlPhone = phone.startsWith('0') ? '234' + phone.slice(1) : phone;
+          const waLink = `https://wa.me/${intlPhone}?text=${encodeURIComponent(message)}`;
+          sheet.getRange(index + 2, thankedCol + 1).setValue(waLink);
+          waLinks++;
+        }
+      } else if (method === 'email' || (!method && email)) {
+        if (email && email.includes('@')) {
+          const body = `<div style="font-family: Arial, sans-serif; max-width: 600px; color: #333;">
+            <h2 style="color: #c9973f;">Dear ${name},</h2>
+            <p>We are writing to say a massive thank you for being a part of our wedding.</p>
+            <p>Your work on the day was absolutely incredible, and we are so grateful for the effort, time, and care you put into making our event special.</p>
+            <p>Thank you for helping us create memories we will cherish forever.</p>
+            <br>
+            <p>With love and gratitude,</p>
+            <p><b>${coupleNames}</b></p>
+          </div>`;
+          MailApp.sendEmail({ to: email, subject: `Thank you from ${coupleNames}!`, htmlBody: body });
+          sheet.getRange(index + 2, thankedCol + 1).setValue('Sent');
+          emailsSent++;
+        }
+      }
     }
   });
 
-  SpreadsheetApp.getUi().alert(`Wedding Vendor Thank Yous Complete!\n\nSent ${totalSent} emails.\nSkipped ${totalSkipped} chosen vendors (no email found).`);
+  SpreadsheetApp.getUi().alert(`Vendor Thank Yous Complete!\n\nSent ${emailsSent} emails.\nGenerated ${waLinks} WhatsApp links.`);
 }
 
 function sendCountdownReminders() {
@@ -1514,6 +1442,89 @@ function sendPrivateVows() {
   const vowsSheet = ss.getSheetByName('Private_Vows');
   if (!metaSheet || !vowsSheet) return;
 
+  // 🚨 TEST MODE: Change this to true to test the email right now. 
+  const TEST_MODE = false;
+
+  // 1. Get the dynamic wedding date
+  const metaData = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
+  const weddingDateStr = (metaData.find(r => r[0] === 'wedding_date') || [])[1];
+  if (!weddingDateStr) return;
+
+  const weddingDate = new Date(weddingDateStr);
+  const today = new Date();
+  
+  const wDate = weddingDate.toISOString().split('T')[0];
+  const tDate = today.toISOString().split('T')[0];
+
+  // 2. Check the date & time (Sends after 12:00 PM on the wedding day)
+  if (!TEST_MODE) {
+    if (wDate !== tDate) return;
+    if (today.getHours() < 12) return;
+  }
+
+  // 3. Read the vows (7 columns including Type)
+  const lastRow = vowsSheet.getLastRow();
+  if (lastRow < 2) return;
+  
+  // Columns: Sender(0), Email(1), Message(2), PDF ID(3), Audio ID(4), Status(5), Type(6)
+  const vows = vowsSheet.getRange(2, 1, lastRow - 1, 7).getValues();
+  
+  vows.forEach((vow, index) => {
+    const sender = vow[0];
+    const recipient = vow[1];
+    const message = vow[2];
+    const pdfId = vow[3];
+    const audioId = vow[4];
+    const status = vow[5];
+    const type = vow[6];
+
+    // 4. Skip if it's a Morning message or already sent
+    if (type === 'Morning') return;
+    if (status === 'Sent' || !recipient || !message) return;
+
+    let attachments = [];
+    
+    // 5. Attach the PDF
+    if (pdfId) {
+      try {
+        const file = DriveApp.getFileById(pdfId);
+        attachments.push(file.getBlob());
+      } catch (err) {
+        console.error('Could not find PDF with ID: ' + pdfId);
+      }
+    }
+
+    // 6. Attach the Audio
+    if (audioId) {
+      try {
+        const file = DriveApp.getFileById(audioId);
+        attachments.push(file.getBlob());
+      } catch (err) {
+        console.error('Could not find Audio with ID: ' + audioId);
+      }
+    }
+
+    // 7. Send the email
+    MailApp.sendEmail({
+      to: recipient,
+      subject: `For your eyes (and ears) only 💌`,
+      htmlBody: `<div style="font-family: 'Georgia', serif; font-size: 18px; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 30px; background-color: #faf9f7; border-radius: 10px; border: 1px solid #e8e4e0;">
+        <p>${message.replace(/\n/g, '<br>')}</p>
+      </div>`,
+      attachments: attachments
+    });
+    
+    // 8. Mark as Sent in Column F
+    vowsSheet.getRange(index + 2, 6).setValue('Sent');
+  });
+}
+
+function sendMorningMessage() {
+  const ss = SpreadsheetApp.getActive();
+  const metaSheet = ss.getSheetByName('_app_meta');
+  const vowsSheet = ss.getSheetByName('Private_Vows');
+  if (!metaSheet || !vowsSheet) return;
+
   const TEST_MODE = false;
 
   const metaData = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
@@ -1528,13 +1539,15 @@ function sendPrivateVows() {
 
   if (!TEST_MODE) {
     if (wDate !== tDate) return;
-    if (today.getHours() < 12) return;
+    // Only send between 5:00 AM and 8:00 AM
+    if (today.getHours() < 5 || today.getHours() >= 8) return;
   }
 
   const lastRow = vowsSheet.getLastRow();
   if (lastRow < 2) return;
   
-  const vows = vowsSheet.getRange(2, 1, lastRow - 1, 6).getValues();
+  // Read all columns (we added 'Type' at the end, so we read 7 columns now)
+  const vows = vowsSheet.getRange(2, 1, lastRow - 1, 7).getValues();
   
   vows.forEach((vow, index) => {
     const sender = vow[0];
@@ -1543,8 +1556,10 @@ function sendPrivateVows() {
     const pdfId = vow[3];
     const audioId = vow[4];
     const status = vow[5];
+    const type = vow[6]; // The new 'Type' column
 
-    if (status === 'Sent' || !recipient || !message) return;
+    // Only process rows marked as "Morning", and only if not already sent
+    if (type !== 'Morning' || status === 'Sent' || !recipient || !message) return;
 
     let attachments = [];
     
@@ -1568,16 +1583,14 @@ function sendPrivateVows() {
 
     MailApp.sendEmail({
       to: recipient,
-      subject: `For your eyes (and ears) only 💌`,
+      subject: `Good morning 💌`,
       htmlBody: `<div style="font-family: 'Georgia', serif; font-size: 18px; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 30px; background-color: #faf9f7; border-radius: 10px; border: 1px solid #e8e4e0;">
         <p>${message.replace(/\n/g, '<br>')}</p>
-        <p style="font-size: 14px; color: #666; margin-top: 20px;">
-          <em>(I have attached both a written PDF and an audio recording for you to listen to.)</em>
-        </p>
       </div>`,
       attachments: attachments
     });
     
+    // Mark as Sent so it doesn't send again
     vowsSheet.getRange(index + 2, 6).setValue('Sent');
   });
 }

@@ -3,284 +3,155 @@
 A private, mobile-first wedding planner that turns your own Google Sheet into an app.
 No subscription, no third-party database, no vendor holding your guest list.
 
-**Three moving parts, nothing else:**
+**How it fits together — three moving parts:**
 
 ```
+
 Phone / laptop
-   │
-   ├── GitHub Pages .......... index.html + app.js + styles.css + config.js   (static, no build step)
-   │
-   ├── Apps Script Web App ... @OnlyCurrentDoc.txt                            (all reads/writes/email)
-   │
-   └── Google Sheet .......... _app_config, _app_meta, and your data tabs     (the database)
+│
+├── GitHub Pages .......... the app you open in a browser
+├── Apps Script ........... reads + writes your sheet, sends emails
+└── Google Sheet .......... your data (the database)
+
 ```
 
-The frontend is a single-page app with hash routing (`#/Overview`). It talks to exactly
-one URL and never sees your spreadsheet structure beyond what `_app_config` declares.
+The app is a single page. It talks to exactly one URL and never sees more of your
+spreadsheet than it needs to.
 
 ---
 
 ## 📱 At a glance
 
-| Route | View | What it's for |
-|---|---|---|
-| `_today` | Today | Overdue tasks, due this week, guests still pending, deposits due in 14 days |
-| `_overview` | Overview | Countdown, progress bars, finances with an NGN ⇄ USD toggle, key dates, editable details |
-| `_team` | Team | Everyone working on the wedding, with 📞 / 💬 buttons and food quantities |
-| `_vendors` | Vendors | Every supplier from the vendor source sheets, with inline stage editing |
-| `_gifts` | Gifts & Cash | Gifts + cash contributions merged, thank-you tracking, per-currency totals |
-| `_logistics` | Logistics | Venue run + new home + rentals merged, with inline status dropdowns |
-| `Planning Schedule` | Timeline | The macro plan, bucketed by date, filterable |
-| `Bridal List` | Budget | Dowry / ceremony items grouped by ALL-CAPS section headers |
-| `budget_flat` | Budget | Section cards, spend progress, inline editing |
-| `Guest List` | Guests | RSVP with ✓ / ✕ quick actions, Coming / Pending / Attended filters |
-| `_search` | Search | Not in the sidebar — appears when you type in the global search box |
+| Tab | What it's for |
+|---|---|
+| **Today** | Overdue tasks, due this week, guests still pending, deposits due in 14 days |
+| **Overview** | Countdown, progress bars, finances with a NGN ⇄ USD toggle, key dates, editable details |
+| **Team** | Everyone working on the wedding, with 📞 / 💬 buttons and food quantities |
+| **Vendors** | Every supplier from the vendor sheets, with inline stage editing |
+| **Gifts & Cash** | Gifts + cash contributions merged, thank-you tracking, per-currency totals |
+| **Logistics** | Venue run + new home + rentals merged, with inline status dropdowns |
+| **Send Day-Of** | Compose + broadcast the Day-Of schedule to `contact_email` |
+| **Planning Schedule** | The macro plan, bucketed by date, filterable |
+| **Bridal List** | Dowry / ceremony items grouped by ALL-CAPS section headers |
+| **Budget** | Section cards, spend progress, inline editing |
+| **Guest List** | RSVP with ✓ / ✕ quick actions, Coming / Pending / Attended filters |
+| **Search** | Not in the sidebar — appears when you type in the global search box |
 
 **Things people forget it can do:**
 
 * **Post-Wedding Mode** — a 🎉 button pinned to the bottom of the sidebar. Flips the app to
-  only *Gifts & Cash* and *Logistics* (the two things you still use after the day), and hides
-  every planning tab. Persisted in `localStorage` as `postWedding`. Tap again to go back.
-* **Global search** — sidebar box, searches every `type: data` sheet in parallel. Results are
-  clickable and jump to the sheet **with the matched row already expanded** (`state.pendingExpand`).
-* **Add to Calendar** — Overview has a 📅 button that hits `?ics=true` and downloads an `.ics`.
-* **Email the Day-Of schedule to yourselves** — button on the Day-Of view (`broadcastDayOf`).
-* **Lock App** — wipes the saved password from `localStorage` and reloads to the login screen.
+  only *Gifts & Cash* and *Logistics* (the two things you still use after the day) and hides
+  every planning tab. Persisted per device. Tap again to go back.
+* **Global search** — sidebar box, searches every tab in parallel. Results jump straight to the
+  matched row, already expanded.
+* **Add to Calendar** — Overview has a 📅 button that downloads an `.ics` file.
+* **Email the Day-Of schedule to yourselves** — the 📧 button on the Day-Of view, or the
+  **Send Day-Of** tab.
+* **Morning Message + Private Vows** — two scheduled emails on the wedding day. See §5.
+* **Lock App** — wipes the saved password from this device and returns to the login screen.
 
 ---
 
-## 🚀 1. Setup
+## 🚀 1. Getting started
 
-### Step 1 — The Google Sheet
+Setting up is a **one-time job for whoever builds this**. If that's you, follow the two
+halves below. If someone set the app up for you, skip to §2.
+
+### 1a. The Google Sheet
 
 Copy the template. These tabs must exist:
 
 **Control tabs**
 
-* `_app_config` — one row per tab the app knows about (what to show, how to render it, which
-  columns are which). See §5.
-* `_app_meta` — key/value settings, plus the group name that decides which Overview accordion
-  a value appears in. See §5.
-* `_app_config` must also contain a **Named Range** called `Budget_Total_Deposits`.
+* `_app_config` — one row per tab the app knows about.
+* `_app_meta` — key/value settings, plus the group name that decides which Overview
+  accordion a value appears in.
+* `_app_config` must also contain a **Named Range** called `Budget_Total_Deposits`. The
+  Overview "Available Cash" card reads through this range; without it the figure is wrong.
 
-**Data tabs** (column names matter — see §5 for the required ones)
+**Data tabs**
 
 `Planning Schedule`, `Day-Of Timeline`, `Bridal List`, `budget_flat`, `Guest List`,
 `Gifts Received`, `Cash Contributions`, `Rentals Tracker`,
 `Things to get to and from venue`, `Things to take back to new home`, `Team`,
-the vendor source sheets, and `Private_Vows`.
+the vendor source sheets, and `Private_Vows` (see §5).
 
 > `budget_flat` is a generated mirror of the Budget sheet. Don't type into it — rebuild it from
 > ⚙️ Workbook Tools ➡️ **Refresh budget_flat from Budget**.
 
-### Step 2 — Apps Script (the backend)
+### 1b. Apps Script (the backend)
 
 1. Open the sheet → **Extensions → Apps Script**.
 2. Paste `@OnlyCurrentDoc.txt`.
 3. Set `const API_SECRET` to a long random string. **This is the only thing protecting your data.**
 4. Set `MAX_ROW` (default 450) — the backend will not read or write past this row.
-5. **Permissions (required):** ⚙️ Project Settings → check *"Show `appsscript.json` manifest file
-   in editor"* → open `appsscript.json` → replace with:
+5. Save → run `setupExistingData` (grant permissions) → run `installTriggers`.
+   The manifest (`appsscript.json`) already lists the right scopes — no editing needed.
+6. **Deploy → New deployment → Web app.** Execute as *Me*, access *Anyone*. Copy the URL —
+   that's your `apiUrl`. Re-deploying *creates a new URL*; update `config.js` if that happens.
+7. Add the daily trigger: ⏰ Triggers → `sendCountdownReminders` → Time-driven → Day timer → 8–9am.
+   **Do not set the Private Vows / Morning Message triggers yet** — see §5.
 
-```json
-{
-  "timeZone": "Africa/Lagos",
-  "dependencies": {},
-  "exceptionLogging": "STACKDRIVER",
-  "runtimeVersion": "V8",
-  "oauthScopes": [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-    "https://www.googleapis.com/auth/presentations",
-    "https://www.googleapis.com/auth/gmail.compose",
-    "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/script.send_mail",
-    "https://www.googleapis.com/auth/script.external_request",
-    "https://www.googleapis.com/auth/script.scriptapp"
-  ],
-  "webapp": {
-    "executeAs": "USER_DEPLOYING",
-    "access": "ANYONE_ANONYMOUS"
-  }
-}
-```
-
-6. Save → run `setupExistingData` (grant permissions) → run `installTriggers`.
-7. **Deploy → New deployment → Web app.** Execute as *Me*, access *Anyone*. Copy the URL — that's
-   your `apiUrl`.
-8. Add the daily trigger: ⏰ Triggers → `sendCountdownReminders` → Time-driven → Day timer → 8–9am.
-
-### Step 3 — GitHub Pages (the frontend)
+### 1c. GitHub Pages (the frontend)
 
 1. Fork this repo.
-2. Edit `config.js`:
-
-```js
-window.WEDDING_CONFIG = {
-  apiUrl: 'https://script.google.com/macros/s/XXXX/exec',
-  secret: ''            // optional — the login screen overrides this
-};
-```
-
+2. Edit `config.js` and paste your `apiUrl`.
 3. Settings → Pages → deploy from `main`.
-4. Open the Pages URL. The login screen asks for `API_SECRET`; it's stored in
-   `localStorage.wedding_secret` so you only type it once per device.
+4. Open the Pages URL. The login screen asks for `API_SECRET`; it's stored on the device so
+   you only type it once per phone or laptop.
 
----
-
-## 📁 2. Files in this repo
+### Files in this repo
 
 | File | What it is |
 |---|---|
-| `index.html` | Shell only: login overlay, sidebar, global search, status line, Refresh / Lock buttons, toast. **Bump `app.js?v=` here after editing `app.js` or `styles.css`.** |
-| `config.js` | `window.WEDDING_CONFIG` — API URL + optional default secret. |
-| `app.js` | Everything else: state, API client, field-role detection, routing, all views. |
-| `styles.css` | The whole design system (§10). |
-| `@OnlyCurrentDoc.txt` | The Apps Script backend (API, menu, automations). |
+| `index.html` | The app shell (login, sidebar, search, status line, buttons). |
+| `config.js` | Your API URL + an optional default secret. |
+| `app.js` | All the views and the API client. |
+| `styles.css` | The look and feel. |
+| `@OnlyCurrentDoc.txt` | The Apps Script backend. |
 | `README.md` | This file. |
-| `HANDOVER.md` | Deeper architectural notes for whoever inherits this. |
+| `HANDOVER.md` | Architecture notes for whoever inherits this. |
+
+> Editing `app.js` or `styles.css` is a developer job. See `HANDOVER.md`.
 
 ---
 
-## 🧭 3. Using the app
+## 🧭 2. Using the app
 
-**Sidebar.** Routes come from two places: the hard-coded `VIRTUAL_NAV` array in `app.js`
-(Today, Overview, Team, Vendors, Gifts & Cash, Logistics) and every `_app_config` row with
-`visible: TRUE`. Rows with `type: link` render as ↗ external links. Entries are sorted by
-`order` / `sortOrder`.
-
-**Six sheets are permanently hidden from the sidebar** because they're surfaced through a
-merged view: `Gifts Received`, `Cash Contributions`, `Things to get to and from venue`,
-`Things to take back to new home`, `Rentals Tracker`, plus `SolarCalc`. They stay
-`visible: TRUE` in `_app_config` (see Rule 8).
+**Sidebar.** The tabs you see on the left come from two places: a fixed set
+(Today, Overview, Team, Vendors, Gifts & Cash, Logistics, Send Day-Of) and every tab marked
+`visible: TRUE` in `_app_config`. Some tabs (Gifts Received, Cash Contributions, the two
+"Things to…" lists, Rentals) don't appear in the sidebar because they're folded into the
+merged **Gifts & Cash** and **Logistics** views.
 
 **Editing.**
 
-* **Tick a box** → writes immediately, no save button (optimistic, reverts on failure).
+* **Tick a box** → saves immediately, no save button (reverts on failure).
 * **Tap ⋯ (or the row text)** → inline editor with Save / Cancel / Delete. Only changed fields
-  are sent, and dates are compared as `YYYY-MM-DD` so a date picker round-trip doesn't count as a change.
-* **Quick-add strip** → the `+ Add` button opens a strip containing only the columns listed in
-  `quickAdd` for that sheet.
-* **Overview stat cards** → click *Total Saved* or *Target Goal* to edit inline (saves to `_app_meta`).
+  are sent, and dates are compared as `YYYY-MM-DD` so a date picker round-trip doesn't count
+  as a change.
+* **`+ Add`** → opens a strip containing only the columns listed in `quickAdd` for that tab.
+* **Overview stat cards** → click *Total Saved* or *Target Goal* to edit inline.
 * **Overview details** → click any value in an accordion to edit; dates get a date picker.
-* **Logistics / Vendors** → change status or pipeline stage straight from the row's dropdown;
-  no editor needed.
+* **Logistics / Vendors** → change status or pipeline stage straight from the row's dropdown.
 
-**Caching.** Rows are cached for **5 minutes**; `Guest List` only **60 seconds** (it changes
-from outside the app). Any write clears that sheet's cache; Team writes and `_app_meta` writes
-also clear the Overview cache. The **Refresh** button clears all cached rows but **not** the
-schema — see Rule 7.
+**Refreshing.** Data refreshes every **5 minutes**; **Guest List** every **60 seconds**
+(it changes from outside the app). Tap **Refresh** to force it now. After renaming a column
+in the sheet, **hard-refresh the browser** (⌘⇧R / Ctrl+Shift+R) so the app re-reads the layout.
 
-**Mobile.** ≤900px the sidebar becomes a drawer (☰, backdrop, auto-closes on navigation).
-On desktop it collapses instead, and the collapsed state is remembered in
-`localStorage.sidebarCollapsed`. Printing hides the sidebar, toolbar, chips and search.
+**On your phone.** The sidebar becomes a drawer (☰). Printing hides the sidebar, toolbar,
+chips and search.
 
 ---
 
-## 🗃️ 4. The API (what the frontend expects)
+## ⚙️ 3. Your settings
 
-One URL, one secret, no OAuth.
-
-### GET
-
-| Query | Returns |
-|---|---|
-| `?secret=…&schema=true` | `{ schema: [ {…}, … ] }` or `{ error: "unauthorized" }` |
-| `?secret=…&overview=true` | `{ meta, metaGrouped, stats, team }` |
-| `?secret=…&sheet=Planning%20Schedule` | `{ rows: [ { Column: value, …, _row: 42 } ] }` |
-| `?secret=…&ics=true` | `text/calendar` attachment |
-
-`_row` is the physical sheet row number. Every row the app renders carries it, and every
-write sends it back so the backend can refuse to write if the row has shifted.
-
-### POST
-
-```
-Content-Type: text/plain;charset=utf-8     ← deliberately text/plain (no CORS preflight)
-Body: { secret, sheet, action, data, id, row }
-```
-
-| `action` | Used by | Notes |
-|---|---|---|
-| `create` | every `+ Add` | `data` = new row; backend inserts checkboxes and syncs Budget → `budget_flat` |
-| `update` | tick box, inline editor, status dropdowns | `id` + `row` are sent for verification |
-| `delete` | inline editor | `id` + `row` |
-| `createTeam` / `updateTeam` / `deleteTeam` | Team editor | always sheet `Team`, `row` based |
-| `broadcastDayOf` | Day-Of → 📧 Email Schedule | no data |
-| `update` on `_app_meta` | Overview editors | `id` = the meta **key**, `data` = `{ value }` |
-
-Responses are `{ ok: true }` or `{ error: "…" }`. The only error string the frontend
-special-cases is `unauthorized` (login screen).
-
-### What `overview=true` must return
-
-```
-meta          { wedding_date, couple_names, hashtag, wedding_venue_name,
-                reception_venue_name, tm_date, friends_night_date,
-                savings, savings_goal, usd_savings, usd_savings_goal, contact_email, … }
-
-metaGrouped   { "Dates": [{key,label,value}], "Couple": […], "Venue": […], … }
-
-stats         { guests_total, guests_coming, planning_total, planning_done,
-                bridal_total, bridal_done, budget_budgeted, budget_actual,
-                total_saved, savings_goal, savings_months_left,
-                usd_savings, usd_savings_goal, usd_remaining,
-                budget_available }
-
-team          [ { role, contact, phone, events, qty, description, _row } ]
-```
-
-Overview hides the `Dates` / `Couple` / `Team` / `Budget` groups from the details grid
-(Dates is rendered separately as "Key Dates"; Couple feeds the hero) and hides the keys
-`contact_email`, `savings`, `cash_at_hand`, `usd_savings`, `usd_savings_goal`.
-
----
-
-## ⚙️ 5. The data model
-
-### `_app_config` — the schema
-
-The app reads these **field names** from each row. **Never retype a row — copy an existing
-one and edit the cells**, because the column positions matter and `apiCreate` depends on them.
-
-| Field | Meaning |
-|---|---|
-| `sheet` | The tab name (also the route, e.g. `#/Guest%20List`) |
-| `label` | Sidebar + page title |
-| `type` | `data` (readable rows) or `link` (just an external URL) |
-| `view` | `renderTimeline`, `renderBudget`, `renderGuests`, `renderDayOfSchedule` — anything else falls back to the generic quick list |
-| `visible` | `TRUE` shows it in the sidebar (merged sheets stay `TRUE` — see Rule 8) |
-| `sortOrder` | Sidebar position |
-| `columns` | Optional CSV of headers; if blank the app infers them from the first row |
-| `idColumn` | 1-based index of the ID column; if it's blank/`TRUE`/`FALSE` the app falls back to `_row` |
-| `checkField` | The tick-box column (Done / Returned / Said Thank You / Packed …) |
-| `nameField` | The main text column. **Must match the real header exactly** (Rule 9) |
-| `statusField` | Optional status/pipeline column |
-| `dateField` | Optional date column, used for overdue logic and bucketing |
-| `quickAdd` | CSV of columns shown in the `+ Add` strip |
-| `validations` | Optional map of `Column → [allowed values]`, used to build dropdowns |
-| `vendorKind` | Marks this sheet as a vendor pipeline; the label becomes a filter chip |
-| `url` | For `type: link` rows |
-
-If `checkField` / `nameField` / `statusField` / `dateField` are blank, `detectFieldRoles()`
-guesses them from the header names (`returned|packed|done|thanked|…`, `name|item|task|vendor|…`,
-`status|stage|…`, `date|due|when|deadline|time`). Guessing is for convenience; explicit is safer.
-
-**All fields are optional except the app is happiest when you fill in `checkField`,
-`nameField` and `quickAdd` by hand.**
-
-**The Day-Of Timeline row is the fragile one** — it must line up exactly like this (note the
-blank cells; they are not optional):
-
-```
-Day-Of Timeline | Day-Of Schedule | 1 | 2 | 1 | TRUE | 11 | (blank) | data | (blank) | Done | Activity | (blank) | Time | Activity,Time | (blank) | renderDayOfSchedule | FALSE
-```
-
-### `_app_meta` — settings
+These live in the `_app_meta` sheet. You can edit them by hand, or click the values on the
+Overview page to edit them in-app.
 
 | Key | Used for |
 |---|---|
-| `wedding_date` | Countdown, `.ics`, Day-Of event labels, Private Vows |
+| `wedding_date` | Countdown, calendar file, Day-Of event labels, Private Vows / Morning Message date gate |
 | `couple_names` | Overview hero |
 | `hashtag` | Overview hero |
 | `wedding_venue_name`, `reception_venue_name` | Overview hero |
@@ -288,14 +159,16 @@ Day-Of Timeline | Day-Of Schedule | 1 | 2 | 1 | TRUE | 11 | (blank) | data | (bl
 | `savings` | Naira "Total Saved" base |
 | `savings_goal` | Naira goal (defaults to ₦30,000,000 if missing) |
 | `usd_savings`, `usd_savings_goal` | USD tab (goal defaults to $12,500) |
-| `contact_email` | Where `broadcastDayOf` / reminders email you. Hidden from the UI |
+| `contact_email` | Where the app emails you the schedule and reminders |
 
 Every other key/value pair shows up in the Overview accordion named by its **group** column.
 Group names are free-form except `Dates`, `Couple`, `Team`, `Budget`, which get special treatment.
 
-### Required columns per sheet
+### Columns each sheet needs to have
 
-| Sheet | Columns the code actually references |
+If a column is renamed in the sheet, the matching view will break. **Keep these names as-is.**
+
+| Sheet | Columns the app actually uses |
 |---|---|
 | `Planning Schedule` | a task/name column, a due-date column, `Person Responsible`, `Done`, optional phase/section |
 | `Day-Of Timeline` | `Activity`, `Time`, `Done`, optional `Location` |
@@ -309,200 +182,147 @@ Group names are free-form except `Dates`, `Couple`, `Team`, `Budget`, which get 
 | `Things to take back to new home` | `Item`, `Status`, `Person Responsible`, `Location` |
 | `Team` | `role`, `contact`, `phone`, `events`, `qty`, `description` — **lowercase, exact** |
 | Vendor sources | a name column (`Wedding Vendor/Company` *or* `Name/Company` *or* `Vendor` *or* `Vendor/Company`), `Type` (*or* `Food items`), `Contact Person`, `Phone number`, `Email`, `Address`, `City/State`, `Price`, `Notes`, `Stage of Communication`, `Vendor Thanked` |
-| `Private_Vows` | `Sender`, `Email`, `Message`, `PDF ID`, `Audio ID`, `Status` |
+| `Private_Vows` | `Sender`, `Recipient Email`, `Message`, `PDF File ID`, `Audio File ID`, `Status`, `Type` — see §5 |
 
 **Guest Response allowed values:** `Coming`, `Pending`, `Not Coming`, `Attended`, `Did Not Attend`.
 A category of exactly `RSVP (auto-added)` triggers the amber "awaiting review" banner.
 
 **Cash currencies:** `NGN` uses `Amount`. Any other currency uses `Original Amount` plus
 `Converted Naira` (blank `Converted Naira` shows a "Pending Exchange" pill). Totals are
-rendered per currency with ₦ / $ / £ / € symbols; `money()` itself only ever formats Naira.
+rendered per currency with ₦ / $ / £ / € symbols.
 
 ---
 
-## 🧩 6. Strings that are hard-coded in `app.js`
+## 💌 4. What the app emails you
 
-Knowing these saves an hour of head-scratching. Renaming any of them in the sheet breaks that view:
-
-| Hard-coded | Lives in | Rename → you must edit |
-|---|---|---|
-| `Planning Schedule`, `Guest List`, `budget_flat` | `renderToday()` | those three sheet names |
-| `Gifts Received`, `Cash Contributions`, `Name of Person`, `Said Thank You`, `Currency`, `Original Amount`, `Converted Naira`, `Amount`, `Gift`, `Date we got gift` | `renderGiftsCash()` | the merged Gifts & Cash view |
-| `Rentals Tracker`, `Things to get to and from venue`, `Things to take back to new home`, `Item`, `Status`, `Returned`, `Person Responsible`, `Location`, `Date of Expected Return`, `Time to return` | `renderLogistics()` | the merged Logistics view **and** its status vocabularies |
-| Status options (`Not started`, `Packed for venue`, `Taken to venue`, `Packed for home`, `Returned home`, `Packed`, `At new home`) | `renderLogistics()` | the dropdowns (mirror them in the sheet's data validation) |
-| `Stage of Communication`, `Stage`, `Phone number`, `Phone numbers`, `Wedding Vendor/Company`, `Name/Company`, `Vendor`, `Vendor/Company`, `Type`, `Food items` | `normalizeVendor()` | the vendor views |
-| `columnMap` (the four vendor sheet names → their name/type/phone/stage columns) | `showVendorAdd()` | **adding a 5th vendor sheet** — without an entry you get the toast *"Unknown vendor sheet"* |
-| Vendor stage fallback list | `renderVendorRow()` | used when `validations` has no options |
-| `chosenStages` list | `renderVendors()` | what the **Chosen** filter counts as chosen |
-| `Guest Response`, `Names`, `Category`, `Number to expect` | `renderGuests()`, `renderToday()` | the guest views |
-| `Team` + `role`, `contact`, `phone`, `events`, `qty`, `description` | `openTeamEditor()` | the Team editor |
-| `Done`, `Activity`, `Time`, `Day-Of Timeline` | `renderDayOfSchedule()` | the day-of view |
-| `budgeted`, `actual`, `deposit`, `section`, `item` | `renderBudget()` | the budget view |
-| `HIDDEN_SHEETS` array | `renderNav()` | sheets hidden from the sidebar |
-| `VIRTUAL_NAV` + `SUBTITLES` | top of `app.js` | adding a new *custom* view (needs code, not just config) |
-
-Adding a normal sheet view is config-only. Adding a **custom** view (like Team or Logistics)
-means: a `renderX()` function, an entry in the `renderView()` dispatcher, an entry in
-`VIRTUAL_NAV`, and a one-line `SUBTITLES` entry.
-
----
-
-## 📜 7. The "Golden Rules"
-
-The app is forgiving, but these will bite you:
-
-1. **Never insert rows above Row 1.** Headers stay on their row; new data goes below them.
-2. **`budget_flat` is a mirror.** Insert or delete a whole row in the Budget sheet and you must
-   run ⚙️ Workbook Tools ➡️ **Refresh budget_flat from Budget**. Adding items through the app
-   does this for you.
-3. **Available Cash** = Savings + Cash Contributions − Total Deposits. Deposits come from the
-   Named Range `Budget_Total_Deposits`. (The Budget tab's "Available" card reads
-   `stats.budget_available`, with the old `Budget!B19` figure as a fallback hint.)
-4. **Adding a vendor category** = new sheet + `_app_config` row + a `vendorKind` label in
-   **Column P** + a new entry in `showVendorAdd()`'s `columnMap` (§6).
-5. **The Day-Of row must be tab-perfect.** See the template in §5. One shifted cell and the
-   view stops rendering.
-6. **`quickAdd` for Guest List must be**
-   `Names,Category,Number to expect,How to invite,Invited to,Guest Response`
-   (Column O). Without it, app-added guests get no `Invited to` and the invitation generator
-   silently skips them.
-7. **Refresh does not reload the schema.** The sidebar **Refresh** only drops cached rows.
-   Change a column name, add a column, or edit `vendorKind` and you must hard-refresh the
-   browser (⌘⇧R / Ctrl+Shift+R) — and bump `app.js?v=` in `index.html` when you ship `app.js`.
-8. **`visible: TRUE` but hidden in the sidebar.** The merged-tab sources are `TRUE` in
-   `_app_config` on purpose: the backend only sends headers for visible sheets. They're hidden
-   from navigation by the `HIDDEN_SHEETS` array in `renderNav()`.
-9. **`nameField` must be spelled exactly like the header.** It's how the backend finds the
-   true last row. A typo makes new items append at `MAX_ROW` (450) and vanish from the view.
-10. **Bridal List uses virtual sections.** No Section column — ALL-CAPS rows in the item column
-    are headers. The backend inserts new items directly beneath the chosen header.
-11. **Phantom rows.** Pre-filled checkboxes make Google Sheets think empty rows are data. The
-    backend ignores rows whose `nameField` is blank, and nothing past `MAX_ROW` (450) is read
-    at all. Need a longer sheet? Raise `MAX_ROW` first.
-12. **Rentals are a boolean behind a dropdown.** The sheet stores `Returned` as a checkbox; the
-    app shows "Needs return / Returned" and translates back to a boolean on save.
-13. **Vendors sync into Team.** Moving a vendor to a chosen stage adds them to `Team` using
-    their `Type` as the role; cutting them removes them. The exact trigger list lives in
-    `syncVendorToTeam()`. **One role per vendor type** — picking a second photographer
-    overwrites the first.
-14. **Row safety.** Every write sends both the ID and `_row`; if rows moved in the meantime the
-    backend refuses rather than writing into the wrong row. Reload and try again.
-15. **The login box only rejects on `unauthorized`.** Any other error string is treated as a
-    successful unlock, so a broken deployment can look like a logged-in-but-empty app.
-
----
-
-## 💌 8. Automations
-
-**Invitations.** Google Slides templates with `<<Name>>` on the slide canvas →
+**Guest invitations.** Google Slides templates with `<<Name>>` on the slide canvas →
 ⚙️ Workbook Tools → *Generate ALL Guest Invitations*. Skips physical cards, anyone already
-marked `Generated`, and anyone whose `Invited to` is blank (the safety net that stops
-`RSVP (auto-added)` rows from getting a PDF before you review them). Delete the word
-`Generated` to force a re-run.
+marked `Generated`, and anyone whose `Invited to` is blank (so auto-added guests don't get a
+PDF before you review them). Delete the word `Generated` to re-run.
 
-**Thank yous.** Needs `Phone`, `Email`, `Thank You Method`, `WA Link` on the gift/cash sheets.
+**Thank-yous.** Uses `Phone`, `Email`, `Thank You Method`, `WA Link` on the gift/cash sheets.
 *Email* creates a Gmail draft, *WhatsApp* writes a `wa.me` link into the sheet, *In Person* is
 skipped. Rows are marked so re-runs don't duplicate.
 
-**Vendor thank yous.** *Send Post-Wedding Vendor Thank Yous* in the menu; it uses the
+**Vendor thank-yous.** *Send Post-Wedding Vendor Thank Yous* in the menu; it uses the
 `Vendor Thanked` column to keep track.
 
-**Day-Of broadcast.** The 📧 button on the Day-Of view calls `broadcastDayOf` and emails the
+**Day-Of broadcast.** The 📧 button on the Day-Of view (or the **Send Day-Of** tab) emails the
 schedule to `contact_email`.
 
-**Daily countdown.** `sendCountdownReminders` runs on the installed trigger and emails on the
-1st of each month (or when a task is overdue): total saved vs `savings_goal`, remaining ÷ months
-left = monthly target, plus upcoming and overdue Planning Schedule tasks.
+**Daily countdown.** Runs on a daily trigger and emails on the 1st of each month (or when a
+task is overdue): total saved vs goal, remaining ÷ months left = monthly target, plus upcoming
+and overdue Planning Schedule tasks.
 
-**Calendar.** `?secret=…&ics=true` builds the `.ics` from `_app_meta` + the Day-Of schedule.
+**Calendar.** The 📅 button on Overview downloads an `.ics` built from `_app_meta` + the
+Day-Of schedule.
 
-**Payment reminders.** `sendPaymentReminders()` exists for deposit chasing — call it from the
-menu, or add its own daily trigger if you want it on a schedule.
+**Payment reminders.** A deposit-chasing email you can trigger from the menu, or put on its
+own daily schedule.
 
----
-
-## 🎨 9. Design system
-
-A dark royal-blue→purple gradient, a warm gold accent, and Fraunces/Inter.
-
-```css
---bg:            #f5f5fa    /* page */
---surface:       #ffffff
---surface-alt:   #fafaff
---text:          #14182c
---muted:         #6b6b85
-
---grad-from:     #1e2a6a    /* royal blue */
---grad-via:      #3a2a78
---grad-to:       #5b2c8c    /* purple */
---gradient:      linear-gradient(135deg, var(--grad-from), var(--grad-via), var(--grad-to))
---gradient-soft: linear-gradient(135deg, #eef0fb, #f3eefb)
-
---accent:        #c9973f    /* warm gold */
---accent-soft:   #fbf4e3
---accent-ring:   rgba(201, 151, 63, 0.28)
-
---success:       #3d8a5e    --danger: #c04848    --warning: #a15c00
-```
-
-* **Display font:** Fraunces — h1/h2/h3, `.hero-couple`, `.hero-days`, `.stat-value`,
-  `.brand`, `.nextup-name`, `.contact-name`, `.section-name`, accordion headers.
-* **Body font:** Inter.
-* **Gradient surfaces:** sidebar, `.btn-primary`, `.hero`, `.progress-fill`, active chips and
-  RSVP chips, a guest row's tick box, the `.section-card` top band, `.toast`.
-* **Gold focus rings** on every input, via `--accent-ring`.
-* **Component vocabulary:** `.ql-list` / `.ql-row` / `.ql-row-main` (the workhorse list),
-  `.ql-editor` (inline editor), `.ql-quick-add` (add strip), `.chips` / `.chip` (filters),
-  `.stats` / `.stat` (with `.editable-stat` for the click-to-edit cards), `.section-cards`,
-  `.vendor-actions` (always visible, never hover-gated), `.logistics-status-select`
-  (pill-shaped native select), `.meta-accordion` (Overview `<details>`), `.tl-date` (calendar
-  badge), `.guest-btn` (✓ / ✕), `.view-subtitle` (the one-liner under each title).
-* **Breakpoints:** 900px = sidebar becomes a drawer / grids go single-column; 720px = list
-  rows, editors and chips reflow; print styles strip chrome and shadows.
-* **Page subtitles** come from the `SUBTITLES` map, keyed by route or sheet name.
+**Wedding-day emails.** A Morning Message (6–7am) and Private Vows (1–2pm) — see §5.
 
 ---
 
-## 💌 10. Private Vows (wedding day)
+## 💌 5. Private Vows & Morning Messages
 
-**⚠️ Do not set the trigger yet.** Apps Script triggers expire, silently lose permissions, and
-break while nobody's looking. The code is installed; the trigger should be added **2–4 weeks
-before** the wedding. A reminder task exists in the Planning Schedule.
+**⚠️ IMPORTANT: Do not set the triggers for this yet.**
+Google Apps Script triggers can expire, lose permissions, or break over time. Set the triggers
+**2 to 4 weeks before the wedding date** (a task is in the Planning Schedule).
 
-**How it works.** `sendPrivateVows()` checks `_app_meta.wedding_date`; if today matches and the
-time is past the configured hour (noon by default), it emails each row of `Private_Vows` —
-optionally with a **PDF and/or an audio file** attached. It refuses to run if the date changes.
+### How it works
 
-**Setup (already done).**
+You can send two separate emails on the wedding day:
 
-1. `Private_Vows` sheet: `Sender`, `Email`, `Message`, `PDF ID`, `Audio ID`, `Status`.
-2. Upload the file(s) to Drive, share *Anyone with the link*, paste the IDs into the sheet.
-3. `sendPrivateVows()` lives in `@OnlyCurrentDoc.txt`.
+1. **The Morning Message:** Sent between 5:00 AM and 8:00 AM to wake the partner up.
+2. **The Private Vows:** Sent after 12:00 PM (after the first ceremony).
 
-**Test it today.** Set `TEST_MODE = true` in `sendPrivateVows` → Run → check the inbox and the
-attachments → delete the word `Sent` from `Status` → set `TEST_MODE = false`.
+Both scripts read from the `Private_Vows` Google Sheet. They check the `wedding_date` in
+`_app_meta` and will not run if the date changes. They support attaching both a PDF and an
+audio file.
 
-**Turn it on.** ⏰ Triggers → **+ Add Trigger** → `sendPrivateVows` → Time-driven → Day timer →
-1–2pm (or whenever the first ceremony wraps) → Save.
+### Setup
+
+1. Create a `Private_Vows` sheet with columns: `Sender`, `Recipient Email`, `Message`,
+   `PDF File ID`, `Audio File ID`, `Status`, `Type`.
+2. Fill in the rows. Use `Morning` in the `Type` column for the early message, and `Afternoon`
+   for the vows.
+3. Upload your PDFs/audios to Google Drive, set them to *"Anyone with link,"* and paste the
+   IDs into the sheet.
+4. The `sendPrivateVows()` and `sendMorningMessage()` functions are already in
+   `@OnlyCurrentDoc.txt`.
+
+### How to test (run manually today)
+
+1. In the script, find `const TEST_MODE = false;` and change it to `true`.
+2. Run the function manually in Apps Script.
+3. Check the inbox to make sure the design looks good and the attachments work.
+4. Go to the sheet and **delete the word "Sent"** from the `Status` column.
+5. Change `TEST_MODE` back to `false`.
+
+### How to turn it on (do this 1 month before the wedding)
+
+1. Open Apps Script.
+2. Click the **⏰ Triggers** icon on the left.
+3. **Trigger 1:** Click **+ Add Trigger** → choose `sendMorningMessage` → Time-driven →
+   Day timer → 6am to 7am. Save.
+4. **Trigger 2:** Click **+ Add Trigger** → choose `sendPrivateVows` → Time-driven →
+   Day timer → 1pm to 2pm. Save.
 
 ---
 
-## 🔧 11. Troubleshooting
+## 📜 6. The Golden Rules
+
+1. **`budget_flat` is a mirror.** Insert or delete a whole row in the Budget sheet and you must
+   run ⚙️ Workbook Tools ➡️ **Refresh budget_flat from Budget**. Adding items through the app
+   does this for you.
+2. **The Day-Of row must be tab-perfect.** One shifted cell in `_app_config` and the view stops
+   rendering. Copy an existing row rather than retyping one.
+3. **`quickAdd` for Guest List must be**
+   `Names,Category,Number to expect,How to invite,Invited to,Guest Response`.
+   Without it, app-added guests get no `Invited to` and the invitation generator silently
+   skips them.
+4. **Column names matter.** Rename a header in the sheet and the matching view breaks. After a
+   rename, hard-refresh the browser.
+5. **Bridal List uses virtual sections.** No Section column — ALL-CAPS rows in the item column
+   are headers. New items go directly beneath the chosen header.
+6. **Phantom rows.** Pre-filled checkboxes make Google Sheets think empty rows are data. The
+   app ignores rows whose name column is blank, and nothing past row 450 is read at all.
+   Need a longer sheet? Raise `MAX_ROW` first.
+7. **Rentals are a boolean behind a dropdown.** The sheet stores `Returned` as a checkbox; the
+   app shows "Needs return / Returned" and translates back to a boolean on save.
+8. **Vendors sync into Team.** Moving a vendor to a chosen stage adds them to `Team` using
+   their `Type` as the role; cutting them removes them. **One role per vendor type** — picking
+   a second photographer overwrites the first.
+9. **Row safety.** If rows moved in the sheet while you were editing, the app refuses the write
+   rather than saving to the wrong row. Reload and try again.
+10. **Private Vows / Morning Message triggers are delicate.** Don't install them until 2–4 weeks
+    before the wedding (§5). They silently expire, so check them again ~1 week before the day.
+
+---
+
+## 🔧 7. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| "Not found" in the content area | The hash route matches no `_app_config` row and no `VIRTUAL_NAV` entry |
+| "Not found" in the content area | The page you clicked matches no tab in `_app_config` |
 | Login loops back to the password box | Wrong `API_SECRET`, or the deployment isn't *Anyone* / was re-deployed under a new URL |
-| A list is empty but the sheet has rows | `nameField` doesn't match the header (Rule 9) |
-| New items appear at row 450 and vanish | Same as above — the backend is appending at `MAX_ROW` |
-| A new column doesn't show in the editor | Schema is cached in memory — hard-refresh the browser (Rule 7) |
-| Vendor stage dropdown is empty | No `validations` for `Stage of Communication`; the fallback list in `renderVendorRow()` takes over |
-| Toast: *"Unknown vendor sheet"* | New vendor sheet missing from `showVendorAdd()`'s `columnMap` |
-| Editing a row says save failed | Rows shifted; reload so `_row` matches again |
+| A list is empty but the sheet has rows | The name column doesn't match the header in `_app_config` |
+| New items appear at row 450 and vanish | Same cause — the app is appending at the row limit |
+| A new column doesn't show in the editor | Hard-refresh the browser so the app re-reads the layout |
+| Vendor stage dropdown is empty | Add a validation list for `Stage of Communication` in `_app_config`, or the fallback list takes over |
+| Toast: *"Unknown vendor sheet"* | A new vendor sheet was added without the matching config entry |
+| Editing a row says save failed | Rows shifted; reload so the app sees them where they are |
 | Status dropdown options don't stick | The sheet's data validation doesn't include that value |
-| App added a row but Budget totals didn't move | Open ⚙️ Workbook Tools → *Refresh budget_flat from Budget* |
+| App added a row but Budget totals didn't move | ⚙️ Workbook Tools → *Refresh budget_flat from Budget* |
+| Vendor sync overwrote an existing Team role | One role per vendor type (Rule 8) — fix the Team row manually |
 
 ---
 
-Built for one wedding, kept generic enough to reuse. If you change something structural,
-update §6 — it's the map to everything the pretty config can't express.
+## 👩‍💻 8. For developers
+
+Architecture, the full API, the `_app_config` schema, hard-coded strings, and the design
+system live in **`HANDOVER.md`**.
+
+If you change something structural in `app.js`, update §6 — it's the map to everything the
+pretty config can't express.
