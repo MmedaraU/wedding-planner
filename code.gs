@@ -860,20 +860,19 @@ function buildOverview() {
   stats.gifts_count = gifts.length;
 
   const cash = readRawRows(ss, 'Cash Contributions', 1, 2);
-// Find the headers so we can check for the new columns
-const cashSheet = ss.getSheetByName('Cash Contributions');
-let convertedColIdx = -1;
-if (cashSheet) {
-  const headers = cashSheet.getRange(1, 1, 1, cashSheet.getLastColumn()).getValues()[0];
-  convertedColIdx = headers.findIndex(h => String(h).toLowerCase() === 'converted naira');
-}
-
-stats.cash_total = cash.reduce((s, r) => {
-  if (convertedColIdx > -1 && r[convertedColIdx] !== '' && r[convertedColIdx] != null) {
-    return s + (Number(r[convertedColIdx]) || 0);
+  const cashSheet = ss.getSheetByName('Cash Contributions');
+  let convertedColIdx = -1;
+  if (cashSheet) {
+    const headers = cashSheet.getRange(1, 1, 1, cashSheet.getLastColumn()).getValues()[0];
+    convertedColIdx = headers.findIndex(h => String(h).toLowerCase() === 'converted naira');
   }
-  return s + (Number(r[1]) || 0); // Fallback to standard Amount column
-}, 0);
+
+  stats.cash_total = cash.reduce((s, r) => {
+    if (convertedColIdx > -1 && r[convertedColIdx] !== '' && r[convertedColIdx] != null) {
+      return s + (Number(r[convertedColIdx]) || 0);
+    }
+    return s + (Number(r[1]) || 0);
+  }, 0);
 
   let baseSavings = Number(meta['savings']) || 0;
   if (baseSavings === 0 && meta['cash_at_hand']) {
@@ -1067,7 +1066,7 @@ function generateInviteForSelectedRow() {
     
     let stillHasPlaceholder = false;
     presentation.getSlides().forEach(slide => {
-      if (slide.getPageElements().some(el => el.getText && el.getText.asString().includes('<<Name>>'))) stillHasPlaceholder = true;
+      if (slide.getPageElements().some(el => el.getText && el.getText().asString().includes('<<Name>>'))) stillHasPlaceholder = true;
     });
     
     presentation.saveAndClose();
@@ -1206,7 +1205,7 @@ function sendVendorThankYous() {
     }
   });
 
-  SpreadsheetApp.getUi().alert(`Vendor Thank Yous Complete!\n\nSent ${emailsSent} emails.\nGenerated ${waLinks} WhatsApp links.`);
+  SpreadsheetApp.getUi().alert(`Vendor Thank Yous Complete!\n\nSent ${emailsSent} emails.\n\nGenerated ${waLinks} WhatsApp links.`);
 }
 
 function sendCountdownReminders() {
@@ -1227,11 +1226,30 @@ function sendCountdownReminders() {
   
   const baseSavings = Number(getMeta('savings')) || 0;
   const savingsGoal = Number(getMeta('savings_goal')) || 30000000;
-  
+
+  // FIX 1: prefer Converted Naira, fall back to Amount, lookup by header
   let cashTotal = 0;
   if (cashSheet && cashSheet.getLastRow() > 1) {
-    const cashData = cashSheet.getRange(2, 1, cashSheet.getLastRow() - 1, 2).getValues();
-    cashTotal = cashData.reduce((sum, r) => sum + (Number(r[1]) || 0), 0);
+    const cashLastCol = cashSheet.getLastColumn();
+    const cashHeaders = cashSheet.getRange(1, 1, 1, cashLastCol).getValues()[0];
+    const convertedIdx = cashHeaders.findIndex(h =>
+      String(h).toLowerCase().trim() === 'converted naira'
+    );
+    const amountIdx = cashHeaders.findIndex(h =>
+      String(h).toLowerCase().trim() === 'amount'
+    );
+    const cashData = cashSheet
+      .getRange(2, 1, cashSheet.getLastRow() - 1, cashLastCol)
+      .getValues();
+    cashTotal = cashData.reduce((sum, r) => {
+      if (convertedIdx > -1 && r[convertedIdx] !== '' && r[convertedIdx] != null) {
+        return sum + (Number(r[convertedIdx]) || 0);
+      }
+      if (amountIdx > -1) {
+        return sum + (Number(r[amountIdx]) || 0);
+      }
+      return sum;
+    }, 0);
   }
   const totalSaved = baseSavings + cashTotal;
   
@@ -1248,34 +1266,58 @@ function sendCountdownReminders() {
   const upcoming = []; 
   const overdue = [];
 
+  // FIX 2: lookup Planning Schedule columns by header name
   const planLastRow = planSheet.getLastRow();
   if (planLastRow > 1) {
-    const planData = planSheet.getRange(2, 1, planLastRow - 1, 3).getValues();
-
-    planData.forEach(row => {
-      const isDone = row[0] === true || row[0] === 'TRUE';
-      const taskName = String(row[1]).trim();
-      const dueDateStr = row[2];
-
-      if (isDone || !taskName || taskName.toUpperCase() === taskName) return;
-      if (dueDateStr) {
-        const dueDate = new Date(dueDateStr); dueDate.setHours(0,0,0,0);
-        const days = Math.round((dueDate - today) / 86400000);
-        if (days < 0) overdue.push({ name: taskName, days: Math.abs(days) });
-        else if (days <= 30) upcoming.push({ name: taskName, days: days });
-      }
+    const planLastCol = planSheet.getLastColumn();
+    const planHeaders = planSheet.getRange(1, 1, 1, planLastCol).getValues()[0];
+    const findCol = (patterns) => planHeaders.findIndex(h => {
+      const s = String(h).toLowerCase().trim();
+      return patterns.some(p => p.test(s));
     });
+    const doneIdx = findCol([/^done$/, /^complete[d]?$/, /^✓$/, /^status$/]);
+    const taskIdx = findCol([/^(task|activity|item|name)$/]);
+    const dueIdx  = findCol([/^(due|due date|deadline|date)$/]);
 
-    if (overdue.length) {
-      taskHtml += `<h3 style="color:#c04848;">🚨 Overdue</h3><ul>`;
-      overdue.slice(0, 5).forEach(t => taskHtml += `<li><b>${t.name}</b> (${t.days}d ago)</li>`);
-      taskHtml += `</ul>`;
+    if (doneIdx === -1 || taskIdx === -1 || dueIdx === -1) {
+      console.warn('sendCountdownReminders: could not identify Planning Schedule columns (Done, Task, Due Date).');
+    } else {
+      const planData = planSheet
+        .getRange(2, 1, planLastRow - 1, planLastCol)
+        .getValues();
+
+      planData.forEach(row => {
+        const isDone =
+          row[doneIdx] === true ||
+          String(row[doneIdx]).toUpperCase() === 'TRUE' ||
+          String(row[doneIdx]).toUpperCase() === 'DONE';
+        const taskName = String(row[taskIdx]).trim();
+        const dueDateStr = row[dueIdx];
+
+        if (isDone || !taskName) return;
+        if (taskName === taskName.toUpperCase() && /[A-Z]/.test(taskName)) return;
+
+        if (dueDateStr) {
+          const dueDate = new Date(dueDateStr);
+          if (isNaN(dueDate.getTime())) return;
+          dueDate.setHours(0, 0, 0, 0);
+          const days = Math.round((dueDate - today) / 86400000);
+          if (days < 0) overdue.push({ name: taskName, days: Math.abs(days) });
+          else if (days <= 30) upcoming.push({ name: taskName, days: days });
+        }
+      });
     }
-    if (upcoming.length) {
-      taskHtml += `<h3 style="color:#c9973f;">⏳ Due Soon</h3><ul>`;
-      upcoming.slice(0, 5).forEach(t => taskHtml += `<li><b>${t.name}</b> (in ${t.days}d)</li>`);
-      taskHtml += `</ul>`;
-    }
+  }
+
+  if (overdue.length) {
+    taskHtml += `<h3 style="color:#c04848;">🚨 Overdue</h3><ul>`;
+    overdue.slice(0, 5).forEach(t => taskHtml += `<li><b>${t.name}</b> (${t.days}d ago)</li>`);
+    taskHtml += `</ul>`;
+  }
+  if (upcoming.length) {
+    taskHtml += `<h3 style="color:#c9973f;">⏳ Due Soon</h3><ul>`;
+    upcoming.slice(0, 5).forEach(t => taskHtml += `<li><b>${t.name}</b> (in ${t.days}d)</li>`);
+    taskHtml += `</ul>`;
   }
 
   const body = `
@@ -1336,64 +1378,174 @@ function sendPaymentReminders() {
   }
 }
 
+// FIX 3: full multi-event ICS with escaped LOCATION and photoshoot venue
 function generateICS() {
   const ss = SpreadsheetApp.getActive();
   const metaSheet = ss.getSheetByName('_app_meta');
   const metaData = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
   const getMeta = (key) => String((metaData.find(r => r[0] === key) || [])[1] || '');
-  
-  const dateStr = getMeta('wedding_date');
-  if (!dateStr) return ContentService.createTextOutput('No date set');
-  
-  const d = new Date(dateStr);
-  const dtStr = d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  
+
+  const escapeIcs = (s) => String(s || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\n/g, '\\n');
+
+  const toIcsDate = (dateStr) => {
+    if (!dateStr) return null;
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return null;
+    return d.toISOString().split('T')[0].replace(/-/g, '');
+  };
+
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const couple = getMeta('couple_names') || 'Our';
+
+  const events = [];
+
+  const addEvent = (uid, summary, dateStr, location, description) => {
+    const d = toIcsDate(dateStr);
+    if (!d) return;
+    events.push([
+      'BEGIN:VEVENT',
+      'UID:' + uid + '@weddingplanner',
+      'DTSTAMP:' + stamp,
+      'DTSTART;VALUE=DATE:' + d,
+      'DTEND;VALUE=DATE:' + d,
+      'SUMMARY:' + escapeIcs(summary),
+      'LOCATION:' + escapeIcs(location || ''),
+      'DESCRIPTION:' + escapeIcs(description || ''),
+      'END:VEVENT'
+    ].join('\r\n'));
+  };
+
+  addEvent(
+    'photoshoot',
+    'Pre-wedding Photoshoot',
+    getMeta('pre_wedding_shoot_1_date'),
+    getMeta('photoshoot_venue'),
+    'Pre-wedding shoot at ' + (getMeta('photoshoot_venue') || 'TBC')
+  );
+
+  addEvent(
+    'tm',
+    'Traditional Marriage',
+    getMeta('tm_date'),
+    getMeta('tm_venue_name'),
+    'Traditional Marriage ceremony'
+  );
+
+  addEvent(
+    'wedding',
+    couple + ' — Church Wedding',
+    getMeta('wedding_date'),
+    getMeta('wedding_venue_name'),
+    'Church Wedding'
+  );
+
+  addEvent(
+    'reception',
+    'Reception',
+    getMeta('reception_date'),
+    getMeta('reception_venue_name'),
+    'Wedding Reception'
+  );
+
   const ics = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//Wedding Planner//EN',
-    'BEGIN:VEVENT',
-    'UID:' + Date.now() + '@weddingplanner',
-    'DTSTAMP:' + dtStr,
-    'DTSTART:' + dtStr,
-    'SUMMARY:' + getMeta('couple_names') + ' Wedding',
-    'LOCATION:' + getMeta('wedding_venue_name'),
-    'DESCRIPTION:Join us for our wedding!',
-    'END:VEVENT',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    ...events,
     'END:VCALENDAR'
   ].join('\r\n');
 
-  return ContentService.createTextOutput(ics).setMimeType(ContentService.MimeType.TEXT).downloadAsFile('Wedding.ics');
+  return ContentService.createTextOutput(ics)
+    .setMimeType(ContentService.MimeType.TEXT)
+    .downloadAsFile('Wedding.ics');
 }
 
+// FIX 5: broadcastDayOf — correct Time vs Activity columns, optional Location
 function broadcastDayOf() {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName('Day-Of Timeline');
-  const meta = ss.getSheetByName('_app_meta').getRange(2, 1, 10, 2).getValues();
-  const email = String((meta.find(r => r[0] === 'contact_email') || [])[1] || '');
+  const metaSheet = ss.getSheetByName('_app_meta');
+  if (!metaSheet) return { error: 'meta sheet not found' };
+
+  const metaData = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
+  const email = String((metaData.find(r => r[0] === 'contact_email') || [])[1] || '');
   if (!email || !sheet) return { error: 'No email configured' };
 
-  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
-  let html = '<h2>Day-Of Schedule</h2><table border="1" cellpadding="5" style="border-collapse: collapse;"><tr><th>Time</th><th>Activity</th></tr>';
-
-  data.forEach(row => {
-    if (row[2]) {
-      const time = row[1] ? new Date(row[1]).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'TBD';
-      html += `<tr><td>${time}</td><td>${row[2]}</td></tr>`;
-    }
+  const lastCol = sheet.getLastColumn();
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const findCol = (patterns) => headers.findIndex(h => {
+    const s = String(h).toLowerCase().trim();
+    return patterns.some(p => p.test(s));
   });
-  html += '</table>';
 
-  MailApp.sendEmail({ to: email, subject: '⏱️ Day-Of Schedule', htmlBody: html });
+  const doneIdx     = findCol([/^done$/]);
+  const activityIdx = findCol([/^activity$/]);
+  const timeIdx     = findCol([/^time$/]);
+  const locationIdx = findCol([/^location$/]);
+
+  if (activityIdx === -1) {
+    return { error: 'Day-Of Timeline missing Activity column' };
+  }
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return { ok: true };
+
+  const data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  let html = '<h2>Day-Of Schedule</h2>' +
+    '<table border="1" cellpadding="8" style="border-collapse: collapse; font-family: Arial, sans-serif;">' +
+    '<tr style="background:#fbf4e3;"><th>Time</th><th>Activity</th>' +
+    (locationIdx > -1 ? '<th>Location</th>' : '') + '</tr>';
+
+  let rowCount = 0;
+  data.forEach(row => {
+    const activity = String(row[activityIdx] || '').trim();
+    if (!activity) return;
+
+    const rawTime = timeIdx > -1 ? row[timeIdx] : '';
+    let timeStr = 'TBD';
+    if (rawTime) {
+      if (rawTime instanceof Date && !isNaN(rawTime.getTime())) {
+        timeStr = Utilities.formatDate(rawTime, 'Africa/Lagos', 'h:mm a');
+      } else {
+        timeStr = String(rawTime).trim();
+      }
+    }
+
+    html += `<tr><td><b>${timeStr}</b></td><td>${activity}</td>`;
+    if (locationIdx > -1) {
+      html += `<td>${String(row[locationIdx] || '').trim()}</td>`;
+    }
+    html += '</tr>';
+    rowCount++;
+  });
+
+  html += '</table>';
+  if (rowCount === 0) {
+    html += '<p><i>No activities found in the Day-Of Timeline sheet.</i></p>';
+  }
+
+  MailApp.sendEmail({
+    to: email,
+    subject: '⏱️ Day-Of Schedule',
+    htmlBody: html
+  });
+
   return { ok: true };
 }
 
+// FIX 7: syncVendorToTeam — don't clobber a manually-entered Team contact
 function syncVendorToTeam(sheetName, data) {
   if (!/Vendor Sourcing$/i.test(sheetName)) return;
 
   const stage = data['Stage of Communication'] || data['Stage'] || '';
-  const name = data['Wedding Vendor/Company'] || data['Name/Company'] || data['Vendor'] || data['Vendor/Company'] || '';
-  const type = data['Type'] || data['Food items'] || '';
+  const name  = data['Wedding Vendor/Company'] || data['Name/Company'] || data['Vendor'] || data['Vendor/Company'] || '';
+  const type  = data['Type'] || data['Food items'] || '';
   const phone = data['Phone number'] || data['Phone numbers'] || '';
 
   if (!name || !type) return;
@@ -1402,35 +1554,48 @@ function syncVendorToTeam(sheetName, data) {
   const teamSheet = ss.getSheetByName('Team');
   if (!teamSheet) return;
 
+  const isChosen = stage && !stage.startsWith('Cut') &&
+    !['', 'Inquiries Made', 'Call Scheduled', 'Quote Received',
+      'Waiting on Final Proposal', 'Waiting for reply'].includes(stage);
+  const isCut = stage && stage.startsWith('Cut');
+
   const lastRow = teamSheet.getLastRow();
   if (lastRow < 2) {
-    if (stage !== '' && !stage.startsWith('Cut') && !stage.includes('Inquiries') && !stage.includes('Call') && !stage.includes('Quote') && !stage.includes('Waiting')) {
-      teamSheet.appendRow([type, '', name, phone]);
-    }
+    if (isChosen) teamSheet.appendRow([type, '', name, phone]);
     return;
   }
 
   const teamData = teamSheet.getRange(2, 1, lastRow - 1, 4).getValues();
   let existingRowIndex = -1;
+  let existingContact = '';
 
   for (let i = 0; i < teamData.length; i++) {
     if (String(teamData[i][0]).trim().toLowerCase() === type.toLowerCase()) {
-      existingRowIndex = i + 2; 
+      existingRowIndex = i + 2;
+      existingContact = String(teamData[i][2] || '').trim();
       break;
     }
   }
 
-  const isChosen = stage && !stage.startsWith('Cut') && !['', 'Inquiries Made', 'Call Scheduled', 'Quote Received', 'Waiting on Final Proposal', 'Waiting for reply'].includes(stage);
-
   if (isChosen) {
     if (existingRowIndex > -1) {
-      teamSheet.getRange(existingRowIndex, 3).setValue(name);
-      teamSheet.getRange(existingRowIndex, 4).setValue(phone);
+      if (existingContact && existingContact.toLowerCase() === name.toLowerCase()) {
+        teamSheet.getRange(existingRowIndex, 3).setValue(name);
+        teamSheet.getRange(existingRowIndex, 4).setValue(phone);
+      } else if (existingContact) {
+        console.log(
+          `Vendor sync skipped: Team role "${type}" already assigned to "${existingContact}", ` +
+          `not overwriting with "${name}". Update the Team sheet manually if this is wrong.`
+        );
+      } else {
+        teamSheet.getRange(existingRowIndex, 3).setValue(name);
+        teamSheet.getRange(existingRowIndex, 4).setValue(phone);
+      }
     } else {
       teamSheet.appendRow([type, '', name, phone]);
     }
-  } else if (stage.startsWith('Cut') && existingRowIndex > -1) {
-    if (String(teamData[existingRowIndex - 2][2]).trim().toLowerCase() === name.toLowerCase()) {
+  } else if (isCut && existingRowIndex > -1) {
+    if (existingContact && existingContact.toLowerCase() === name.toLowerCase()) {
       teamSheet.deleteRow(existingRowIndex);
     }
   }
