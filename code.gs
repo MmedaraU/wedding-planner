@@ -1746,9 +1746,9 @@ function sendMorningMessage() {
       }
     }
 
-    MailApp.sendEmail({
-      to: recipient,
-      subject: `Good morning 💌`,
+MailApp.sendEmail({
+  to: recipient,
+  subject: `For my husband, on our wedding morning 💛`,
       htmlBody: `<div style="font-family: 'Georgia', serif; font-size: 18px; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 30px; background-color: #faf9f7; border-radius: 10px; border: 1px solid #e8e4e0;">
         <p>${message.replace(/\n/g, '<br>')}</p>
       </div>`,
