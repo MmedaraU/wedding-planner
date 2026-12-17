@@ -11,7 +11,7 @@
 const CONFIG = {
   BATCH_SIZE: 200,
   BULK_TRIGGER_MINUTES: 5,
-  MAX_ROW: 450, // 👈 Updated to 450
+  MAX_ROW: 450,
   TIMEZONE: 'GMT+01:00',
   LAST_MODIFIED_SHEET: 'Table of Contents',
   LAST_MODIFIED_CELL: 'H2',
@@ -43,7 +43,14 @@ const CONFIG = {
 // WEB APP API CONFIG
 // ============================================================
 
-const API_SECRET = 'rehoboth';
+// 🔐 Secrets are stored in Project Settings → Script Properties.
+//    Add these two keys there before deploying:
+//      API_SECRET   → e.g. rehoboth
+//      USHER_SECRET → e.g. weddingday
+const _scriptProps = PropertiesService.getScriptProperties();
+const API_SECRET    = _scriptProps.getProperty('API_SECRET')    || '';
+const USHER_SECRET  = _scriptProps.getProperty('USHER_SECRET')  || '';
+
 const CONFIG_SHEET = '_app_config';
 const META_SHEET = '_app_meta';
 const BUDGET_FLAT_SHEET = 'budget_flat';
@@ -94,13 +101,12 @@ function onOpen() {
 }
 
 function installTriggers() {
-  // Clear old triggers
   ScriptApp.getProjectTriggers().forEach(t => {
     if (t.getHandlerFunction() === 'processBulkJobs') {
       ScriptApp.deleteTrigger(t);
     }
   });
-  
+
   SpreadsheetApp.getActiveSpreadsheet().toast(
     'Bulk triggers removed. The app now writes directly to source sheets.',
     'Setup Updated',
@@ -292,6 +298,74 @@ function addDynamicCheckboxesOptimized(ss) {
 }
 
 // ============================================================
+// GUEST CHECK-IN BACKFILL (one-off helpers)
+// ============================================================
+
+/**
+ * Sets "Check-in Status" = "Not checked in" for every Guest List row
+ * that doesn't already have a value. Run once after adding the column.
+ */
+function backfillCheckinStatus() {
+  const sheet = SpreadsheetApp.getActive().getSheetByName('Guest List');
+  if (!sheet) return;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const statusCol = headers.findIndex(h => String(h).trim() === 'Check-in Status') + 1;
+  if (statusCol === 0) {
+    SpreadsheetApp.getUi().alert('Could not find "Check-in Status" header in row 1.');
+    return;
+  }
+  const range = sheet.getRange(2, statusCol, lastRow - 1, 1);
+  const values = range.getValues();
+  let changed = 0;
+  const out = values.map(r => {
+    if (!r[0]) { changed++; return ['Not checked in']; }
+    return [r[0]];
+  });
+  range.setValues(out);
+  SpreadsheetApp.getUi().alert(`Backfilled ${changed} rows with "Not checked in".`);
+}
+
+/**
+ * For every row that has a "Group Name", copies "Number to expect"
+ * into "Check-ins Remaining" (only where Remaining is blank).
+ */
+function backfillGroupSeats() {
+  const sheet = SpreadsheetApp.getActive().getSheetByName('Guest List');
+  if (!sheet) return;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+
+  const groupCol    = headers.findIndex(h => String(h).trim() === 'Group Name') + 1;
+  const expectedCol = headers.findIndex(h => String(h).trim() === 'Number to expect') + 1;
+  const remainCol   = headers.findIndex(h => String(h).trim() === 'Check-ins Remaining') + 1;
+
+  if (!groupCol || !expectedCol || !remainCol) {
+    SpreadsheetApp.getUi().alert('Could not find Group Name / Number to expect / Check-ins Remaining headers.');
+    return;
+  }
+
+  const groups    = sheet.getRange(2, groupCol, lastRow - 1, 1).getValues();
+  const expected  = sheet.getRange(2, expectedCol, lastRow - 1, 1).getValues();
+  const remaining = sheet.getRange(2, remainCol, lastRow - 1, 1).getValues();
+
+  let changed = 0;
+  const out = remaining.map((r, i) => {
+    const hasGroup = String(groups[i][0] || '').trim() !== '';
+    if (hasGroup && !r[0]) {
+      changed++;
+      return [Number(expected[i][0]) || 0];
+    }
+    return [r[0]];
+  });
+
+  sheet.getRange(2, remainCol, lastRow - 1, 1).setValues(out);
+  SpreadsheetApp.getUi().alert(`Backfilled ${changed} group rows with Check-ins Remaining.`);
+}
+
+// ============================================================
 // WEB APP API
 // ============================================================
 
@@ -319,7 +393,7 @@ function getAppConfig() {
     statusField: String(r[12] || ''),
     dateField:   String(r[13] || ''),
     quickAdd:    String(r[14] || '').split(',').map(s => s.trim()).filter(Boolean),
-    vendorKind:  String(r[15] || ''),   
+    vendorKind:  String(r[15] || ''),
     view:        String(r[16] || ''),
     budgetMode:  r[17] === true || r[17] === 'TRUE'
   }));
@@ -375,7 +449,9 @@ function getSheetValidations(sheetName) {
 }
 
 function doGet(e) {
-  if (e.parameter.secret !== API_SECRET) return apiJson({ error: 'unauthorized' });
+  if (e.parameter.secret !== API_SECRET && e.parameter.secret !== USHER_SECRET) {
+    return apiJson({ error: 'unauthorized' });
+  }
   if (e.parameter.schema === 'true') {
     const configs = getAppConfig().filter(c => c.visible || c.vendorKind).sort((a, b) => a.sortOrder - b.sortOrder).map(c => {
       try { c.validations = getSheetValidations(c.sheet); } catch (err) { c.validations = {}; }
@@ -397,7 +473,9 @@ function doGet(e) {
 function doPost(e) {
   let body;
   try { body = JSON.parse(e.postData.contents); } catch (err) { return apiJson({ error: 'invalid body' }); }
-  if (body.secret !== API_SECRET) return apiJson({ error: 'unauthorized' });
+  if (body.secret !== API_SECRET && body.secret !== USHER_SECRET) {
+    return apiJson({ error: 'unauthorized' });
+  }
 
   if (body.action === 'updateTeam') return apiJson(apiUpdateTeam(body));
   if (body.action === 'deleteTeam') return apiJson(apiDeleteTeam(body));
@@ -549,20 +627,20 @@ function apiCreate(sheet, config, data) {
   while (lastColWithHeader > 0 && String(headers[lastColWithHeader - 1]).trim() === '') {
     lastColWithHeader--;
   }
-  
+
   const realHeaders = headers.slice(0, lastColWithHeader);
   const row = realHeaders.map(h => data[h] !== undefined ? data[h] : '');
-  
+
   const lastRow = sheet.getLastRow();
   let lastDataRow = config.dataStart - 1;
-  
+
   if (lastRow >= config.dataStart) {
     const numRows = lastRow - config.dataStart + 1;
-    const sampleCols = Math.min(realHeaders.length, 5); 
+    const sampleCols = Math.min(realHeaders.length, 5);
     const sampleData = sheet.getRange(config.dataStart, 1, numRows, sampleCols).getValues();
-    
+
     for (let i = sampleData.length - 1; i >= 0; i--) {
-      const hasData = sampleData[i].some(cell => 
+      const hasData = sampleData[i].some(cell =>
         cell !== '' && cell !== null && cell !== false && cell !== true && String(cell).trim() !== ''
       );
       if (hasData) {
@@ -573,31 +651,31 @@ function apiCreate(sheet, config, data) {
   }
 
   let insertAt = lastDataRow + 1;
-  
+
   if (sectionName) {
     let nameColIndex = headers.findIndex(h => String(h).toLowerCase() === config.nameField.toLowerCase());
     if (nameColIndex === -1) {
       nameColIndex = headers.findIndex(h => /^(item|task|name|activity|vendor|company|wedding vendor\/company|name\/company)$/i.test(String(h).trim()));
     }
     if (nameColIndex === -1) nameColIndex = 1;
-    
+
     if (nameColIndex >= 0 && nameColIndex < realHeaders.length) {
       const nameValues = sheet.getRange(1, nameColIndex + 1, lastDataRow, 1).getValues();
       let inSection = false;
-      
+
       for (let i = 0; i < nameValues.length; i++) {
         const val = String(nameValues[i][0]).trim();
         const upper = val.toUpperCase();
-        
+
         if (upper.includes(sectionName.toUpperCase())) {
           inSection = true;
           continue;
         }
-        
+
         if (inSection) {
           const isSubtotal = /^(SUB-?TOTAL|TOTAL|GRAND TOTAL)/i.test(val);
           const isHeader = (upper === val && val.length > 3 && /[A-Z]/.test(val) && !isSubtotal);
-          
+
           if (isSubtotal || isHeader) {
             insertAt = i + 1;
             break;
@@ -606,16 +684,16 @@ function apiCreate(sheet, config, data) {
       }
     }
   }
-  
+
   try {
     if (insertAt > sheet.getMaxRows()) {
       sheet.insertRowsAfter(sheet.getMaxRows(), (insertAt - sheet.getMaxRows()) + 50);
     }
-    
+
     if (insertAt > 1 && insertAt <= sheet.getMaxRows()) {
       sheet.insertRowBefore(insertAt);
       sheet.getRange(insertAt, 1, 1, realHeaders.length).setValues([row]);
-      
+
       if (CONFIG.DYNAMIC_CHECKBOX_SHEETS.includes(sheet.getName())) {
         sheet.getRange(insertAt, 1).insertCheckboxes();
       }
@@ -627,12 +705,12 @@ function apiCreate(sheet, config, data) {
     sheet.appendRow(row);
     insertAt = sheet.getLastRow();
   }
-  
+
   if (sheet.getName() === BUDGET_FLAT_SHEET) createNewBudgetRow(sheet, insertAt, data);
   if (/Vendor Sourcing$/i.test(sheet.getName())) {
     try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
   }
-  
+
   applyRowFormattingForSheet(sheet, insertAt);
   return { ok: true };
 }
@@ -652,7 +730,7 @@ function apiUpdate(sheet, config, id, data, rowHint) {
   } else {
     rowIndex = findRowByKey(sheet, config, id);
   }
-  
+
   if (rowIndex === -1 || rowIndex > sheet.getLastRow()) return { error: 'not found' };
 
   const headers = sheet.getRange(config.headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
@@ -661,7 +739,7 @@ function apiUpdate(sheet, config, id, data, rowHint) {
   });
 
   applyRowFormattingForSheet(sheet, rowIndex);
-  
+
   if (sheet.getName() === BUDGET_FLAT_SHEET) syncFlatToBudget(sheet, id);
   if (/Vendor Sourcing$/i.test(sheet.getName())) {
     try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
@@ -717,7 +795,7 @@ function extractBudgetToFlat() {
   let counter = 0;
 
   for (let i = 0; i < data.length; i++) {
-    if (i < 20) continue;   
+    if (i < 20) continue;
     const row  = data[i];
     const colA = String(row[0] || '').trim();
     const colB = String(row[1] || '').trim();
@@ -748,7 +826,7 @@ function createNewBudgetRow(flatSheet, flatRowIndex, data) {
   if (!budget) return;
 
   const sectionName = data.section || '';
-  let insertAt = 150; 
+  let insertAt = 150;
 
   if (sectionName) {
     const lastRow = budget.getLastRow();
@@ -830,13 +908,13 @@ function buildOverview() {
   const budget = readRawRows(ss, BUDGET_FLAT_SHEET, 1, 2);
   stats.budget_budgeted = budget.reduce((s, r) => s + (Number(r[3]) || 0), 0);
   stats.budget_actual = budget.reduce((s, r) => s + (Number(r[4]) || 0), 0);
-  
+
   let totalDeposits = 0;
   try {
     const depRange = ss.getRangeByName('Budget_Total_Deposits');
     if (depRange) totalDeposits = Number(depRange.getValue()) || 0;
   } catch (err) {}
-  
+
   stats.budget_deposit = totalDeposits;
   stats.budget_outstanding = stats.budget_actual - stats.budget_deposit;
 
@@ -878,16 +956,16 @@ function buildOverview() {
   if (baseSavings === 0 && meta['cash_at_hand']) {
     baseSavings = Number(String(meta['cash_at_hand']).replace(/[^0-9.-]+/g, '')) || 0;
   }
-  
+
   stats.budget_available = baseSavings + (stats.cash_total || 0) - (stats.budget_deposit || 0);
   stats.total_saved = (Number(meta['savings']) || 0) + (stats.cash_total || 0);
-  
-  const savingsGoal = Number(meta['savings_goal']) || 30000000; 
+
+  const savingsGoal = Number(meta['savings_goal']) || 30000000;
   stats.savings_goal = savingsGoal;
-  
+
   const daysLeft = Math.ceil((new Date(meta.wedding_date) - new Date()) / 86400000);
   stats.savings_months_left = Math.max(1, Math.ceil(daysLeft / 30));
- 
+
   stats.usd_savings = Number(meta['usd_savings']) || 0;
   stats.usd_savings_goal = Number(meta['usd_savings_goal']) || 12500;
   stats.usd_remaining = Math.max(0, stats.usd_savings_goal - stats.usd_savings);
@@ -900,7 +978,7 @@ function buildOverview() {
   const gi = ss.getSheetByName('Team');
   if (gi) {
     const giLast = gi.getLastRow();
-    if (giLast >= 2) { 
+    if (giLast >= 2) {
       const scan = gi.getRange(1, 1, giLast, 1).getValues();
       let headerRow = -1;
       for (let i = 0; i < scan.length; i++) {
@@ -951,35 +1029,35 @@ function readRawRows(ss, sheetName, headerRow, dataStart) {
 
 function generateInvites() {
   const TEMPLATE_WHITE = '19Pss6onf8znF7rg8Ll0L6CqqQdmRi2RKI2e_rbQG00I';
-  const TEMPLATE_TM = '1ktZbhZHnfJOlgOn7bL5UeZNf_J9-DPHoH23EvuA5e9Y'; 
+  const TEMPLATE_TM = '1ktZbhZHnfJOlgOn7bL5UeZNf_J9-DPHoH23EvuA5e9Y';
   const FOLDER_EMAIL = '1L9v6hvDF9exblvc842RAYUr6R6hvHniz';
   const FOLDER_ECARD = '1TF4xnF0_XA8Z45J_34ilcyx_zOX9RZQw';
-  
+
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('Guest List');
   if (!sheet) return;
 
   const lastRow = sheet.getLastRow();
-  if (lastRow < 3) return; 
-  
-  const data = sheet.getRange(3, 1, lastRow - 2, 13).getValues(); 
+  if (lastRow < 3) return;
+
+  const data = sheet.getRange(3, 1, lastRow - 2, 13).getValues();
   let count = 0;
   let skipped = 0;
 
   data.forEach((row, i) => {
-    const guestName = String(row[0]).trim();        
-    const howToInvite = String(row[2]).toLowerCase().trim(); 
-    const invitedTo = String(row[8]).toLowerCase().trim();   
-    const inviteStatus = String(row[12]).trim(); 
+    const guestName = String(row[0]).trim();
+    const howToInvite = String(row[2]).toLowerCase().trim();
+    const invitedTo = String(row[8]).toLowerCase().trim();
+    const inviteStatus = String(row[12]).trim();
 
-    if (!guestName || guestName.toUpperCase() === guestName) return; 
-    if (!invitedTo || !howToInvite) return; 
-    if (inviteStatus) { skipped++; return; } 
+    if (!guestName || guestName.toUpperCase() === guestName) return;
+    if (!invitedTo || !howToInvite) return;
+    if (inviteStatus) { skipped++; return; }
 
     let targetFolderId = '';
     if (howToInvite.includes('email')) targetFolderId = FOLDER_EMAIL;
     else if (howToInvite.includes('e-invite') || howToInvite.includes('whatsapp') || howToInvite.includes('social') || howToInvite.includes('text')) targetFolderId = FOLDER_ECARD;
-    else return; 
+    else return;
 
     const folder = DriveApp.getFolderById(targetFolderId);
     const needsWhite = invitedTo.includes('white');
@@ -988,29 +1066,29 @@ function generateInvites() {
     let madeOne = false;
 
     const createPdf = (templateId, typeLabel) => {
-      if (!templateId || templateId.includes('PASTE_')) return; 
+      if (!templateId || templateId.includes('PASTE_')) return;
       const template = DriveApp.getFileById(templateId);
       const copy = template.makeCopy(`Invite - ${guestName} (${typeLabel})`, folder);
       const presentation = SlidesApp.openById(copy.getId());
       presentation.replaceAllText('<<Name>>', guestName);
-      
+
       let stillHasPlaceholder = false;
       presentation.getSlides().forEach(slide => {
         if (slide.getPageElements().some(el => el.getText && el.getText().asString().includes('<<Name>>'))) stillHasPlaceholder = true;
       });
-      
+
       presentation.saveAndClose();
       folder.createFile(copy.getAs('application/pdf')).setName(`Invite - ${guestName} (${typeLabel}).pdf`);
       copy.setTrashed(true);
       count++;
       madeOne = true;
-      
+
       if (stillHasPlaceholder) console.warn(`⚠️ Could not find <<Name>> in ${typeLabel} template for ${guestName}. Check your Google Slide!`);
     };
 
     if (needsWhite) createPdf(TEMPLATE_WHITE, 'White Wedding');
     if (needsTM) createPdf(TEMPLATE_TM, 'TM');
-    
+
     if (madeOne) sheet.getRange(i + 3, 13).setValue('Generated');
   });
 
@@ -1019,10 +1097,10 @@ function generateInvites() {
 
 function generateInviteForSelectedRow() {
   const TEMPLATE_WHITE = '19Pss6onf8znF7rg8Ll0L6CqqQdmRi2RKI2e_rbQG00I';
-  const TEMPLATE_TM = '1ktZbhZHnfJOlgOn7bL5UeZNf_J9-DPHoH23EvuA5e9Y'; 
+  const TEMPLATE_TM = '1ktZbhZHnfJOlgOn7bL5UeZNf_J9-DPHoH23EvuA5e9Y';
   const FOLDER_EMAIL = '1L9v6hvDF9exblvc842RAYUr6R6hvHniz';
   const FOLDER_ECARD = '1TF4xnF0_XA8Z45J_34ilcyx_zOX9RZQw';
-  
+
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('Guest List');
   if (!sheet) return;
@@ -1050,31 +1128,29 @@ function generateInviteForSelectedRow() {
     targetFolderId = FOLDER_ECARD;
   } else {
     SpreadsheetApp.getUi().alert('This guest is marked for a physical invitation. The script only generates digital invites.');
-    return; 
+    return;
   }
-  
+
   const folder = DriveApp.getFolderById(targetFolderId);
   let count = 0;
-  let madeOne = false;
 
   const createPdf = (templateId, typeLabel) => {
-    if (!templateId || templateId.includes('PASTE_')) return; 
+    if (!templateId || templateId.includes('PASTE_')) return;
     const template = DriveApp.getFileById(templateId);
     const copy = template.makeCopy(`Invite - ${guestName} (${typeLabel})`, folder);
     const presentation = SlidesApp.openById(copy.getId());
     presentation.replaceAllText('<<Name>>', guestName);
-    
+
     let stillHasPlaceholder = false;
     presentation.getSlides().forEach(slide => {
-      if (slide.getPageElements().some(el => el.getText && el.getText().asString().includes('<<Name>>'))) stillHasPlaceholder = true;
+      if (slide.getPageElements().some(el => el.getText && el.getText.asString().includes('<<Name>>'))) stillHasPlaceholder = true;
     });
-    
+
     presentation.saveAndClose();
     folder.createFile(copy.getAs('application/pdf')).setName(`Invite - ${guestName} (${typeLabel}).pdf`);
     copy.setTrashed(true);
     count++;
-    madeOne = true;
-    
+
     if (stillHasPlaceholder) console.warn(`⚠️ Could not find <<Name>> in ${typeLabel} template for ${guestName}. Check your Google Slide!`);
   };
 
@@ -1099,24 +1175,24 @@ function generateThankYous() {
     if (!sheet) return;
     const lastRow = sheet.getLastRow();
     if (lastRow < 2) return;
-    
+
     const data = sheet.getRange(2, 1, lastRow - 1, 8).getValues();
     data.forEach((row, i) => {
       const name = String(row[0]).trim();
       const item = String(row[1]).trim();
       const thanked = row[2];
-      const phone = String(row[4]).replace(/\D/g, ''); 
+      const phone = String(row[4]).replace(/\D/g, '');
       const email = String(row[5]).trim();
       const method = String(row[6]).toLowerCase().trim();
       const currentStatus = String(row[7]).trim();
-      
+
       if (name && !thanked && method && !currentStatus) {
         const giftMention = isCash ? `generous contribution of ₦${item}` : `thoughtful gift of ${item}`;
         const message = `Dear ${name},\n\nThank you from the bottom of our hearts for your ${giftMention}. Your kindness and generosity have truly touched us as we begin this new chapter of our lives together.\n\nYour warm wishes mean so much to us, and we are incredibly grateful for your love and support.\n\nWith love and gratitude,\nMmedara & Ikedinachi`;
-        
+
         if (method.includes('email') && email) {
           GmailApp.createDraft(email, `Thank you from Mmedara & Ikedinachi!`, message);
-          sheet.getRange(i + 2, 8).setValue('DRAFT CREATED'); 
+          sheet.getRange(i + 2, 8).setValue('DRAFT CREATED');
           count++;
         } else if (method.includes('whatsapp') && phone) {
           const intlPhone = phone.startsWith('0') ? '234' + phone.slice(1) : phone;
@@ -1140,7 +1216,7 @@ function sendVendorThankYous() {
 
   const sheetName = 'Wedding Vendor Sourcing';
   const sheet = ss.getSheetByName(sheetName);
-  
+
   if (!sheet) {
     SpreadsheetApp.getUi().alert('Error: Could not find the Wedding Vendor Sourcing sheet.');
     return;
@@ -1213,7 +1289,7 @@ function sendCountdownReminders() {
   const metaSheet = ss.getSheetByName('_app_meta');
   const planSheet = ss.getSheetByName('Planning Schedule');
   const cashSheet = ss.getSheetByName('Cash Contributions');
-  
+
   if (!metaSheet || !planSheet) return;
 
   const meta = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
@@ -1223,11 +1299,11 @@ function sendCountdownReminders() {
   const rawEmails = getMeta('contact_email');
   const coupleEmails = rawEmails.split(',').map(e => e.trim()).filter(e => e).join(',');
   const coupleName = getMeta('couple_names') || 'Couple';
-  
+
   const baseSavings = Number(getMeta('savings')) || 0;
   const savingsGoal = Number(getMeta('savings_goal')) || 30000000;
 
-  // FIX 1: prefer Converted Naira, fall back to Amount, lookup by header
+  // Fix 1: prefer Converted Naira, fall back to Amount, lookup by header
   let cashTotal = 0;
   if (cashSheet && cashSheet.getLastRow() > 1) {
     const cashLastCol = cashSheet.getLastColumn();
@@ -1252,7 +1328,7 @@ function sendCountdownReminders() {
     }, 0);
   }
   const totalSaved = baseSavings + cashTotal;
-  
+
   if (!weddingDateStr || !coupleEmails) return;
 
   const today = new Date(); today.setHours(0,0,0,0);
@@ -1261,12 +1337,12 @@ function sendCountdownReminders() {
   if (daysLeft < 0) return;
 
   const monthlySavingsNeeded = Math.ceil(Math.max(0, savingsGoal - totalSaved) / monthsLeft);
-  
+
   let taskHtml = '';
-  const upcoming = []; 
+  const upcoming = [];
   const overdue = [];
 
-  // FIX 2: lookup Planning Schedule columns by header name
+  // Fix 2: lookup Planning Schedule columns by header name
   const planLastRow = planSheet.getLastRow();
   if (planLastRow > 1) {
     const planLastCol = planSheet.getLastColumn();
@@ -1324,13 +1400,13 @@ function sendCountdownReminders() {
     <div style="font-family: Arial, sans-serif; max-width: 600px; color: #333;">
       <h2>Hi ${coupleName},</h2>
       <p>You are <b>${monthsLeft} months</b> away! Here is your monthly check-in.</p>
-      
+
       <div style="background: #fbf4e3; padding: 15px; border-radius: 8px; border-left: 4px solid #c9973f;">
         <h3 style="margin-top:0; color:#c9973f;">💰 Financial Goal</h3>
         <p>You have saved <b>₦${totalSaved.toLocaleString()}</b> out of your ₦${(savingsGoal/1000000)}M goal.</p>
         <p>To hit the target, save roughly <b>₦${monthlySavingsNeeded.toLocaleString()}</b> every month.</p>
       </div>
-      
+
       <h3>📋 Action Items</h3>
       ${taskHtml || '<p>No urgent tasks! Enjoy the break.</p>'}
       <p>Open your <a href="https://mmedarau.github.io/wedding-planner/">Wedding App</a> to update.</p>
@@ -1338,10 +1414,10 @@ function sendCountdownReminders() {
   `;
 
   if (upcoming.length > 0 || overdue.length > 0 || today.getDate() === 1) {
-    MailApp.sendEmail({ 
-      to: coupleEmails, 
-      subject: `Wedding Update: ${monthsLeft} months to go!`, 
-      htmlBody: body 
+    MailApp.sendEmail({
+      to: coupleEmails,
+      subject: `Wedding Update: ${monthsLeft} months to go!`,
+      htmlBody: body
     });
   }
 }
@@ -1378,7 +1454,7 @@ function sendPaymentReminders() {
   }
 }
 
-// FIX 3: full multi-event ICS with escaped LOCATION and photoshoot venue
+// Fix 3: multi-event ICS with escaped LOCATION and photoshoot venue
 function generateICS() {
   const ss = SpreadsheetApp.getActive();
   const metaSheet = ss.getSheetByName('_app_meta');
@@ -1466,7 +1542,7 @@ function generateICS() {
     .downloadAsFile('Wedding.ics');
 }
 
-// FIX 5: broadcastDayOf — correct Time vs Activity columns, optional Location
+// Fix 5: broadcastDayOf — correct Time vs Activity columns, optional Location
 function broadcastDayOf() {
   const ss = SpreadsheetApp.getActive();
   const sheet = ss.getSheetByName('Day-Of Timeline');
@@ -1539,7 +1615,7 @@ function broadcastDayOf() {
   return { ok: true };
 }
 
-// FIX 7: syncVendorToTeam — don't clobber a manually-entered Team contact
+// Fix 7: syncVendorToTeam — don't clobber a manually-entered Team contact
 function syncVendorToTeam(sheetName, data) {
   if (!/Vendor Sourcing$/i.test(sheetName)) return;
 
@@ -1607,33 +1683,29 @@ function sendPrivateVows() {
   const vowsSheet = ss.getSheetByName('Private_Vows');
   if (!metaSheet || !vowsSheet) return;
 
-  // 🚨 TEST MODE: Change this to true to test the email right now. 
+  // 🚨 TEST MODE: Change this to true to test the email right now.
   const TEST_MODE = false;
 
-  // 1. Get the dynamic wedding date
   const metaData = metaSheet.getRange(2, 1, metaSheet.getLastRow() - 1, 2).getValues();
   const weddingDateStr = (metaData.find(r => r[0] === 'wedding_date') || [])[1];
   if (!weddingDateStr) return;
 
   const weddingDate = new Date(weddingDateStr);
   const today = new Date();
-  
+
   const wDate = weddingDate.toISOString().split('T')[0];
   const tDate = today.toISOString().split('T')[0];
 
-  // 2. Check the date & time (Sends after 12:00 PM on the wedding day)
   if (!TEST_MODE) {
     if (wDate !== tDate) return;
     if (today.getHours() < 12) return;
   }
 
-  // 3. Read the vows (7 columns including Type)
   const lastRow = vowsSheet.getLastRow();
   if (lastRow < 2) return;
-  
-  // Columns: Sender(0), Email(1), Message(2), PDF ID(3), Audio ID(4), Status(5), Type(6)
+
   const vows = vowsSheet.getRange(2, 1, lastRow - 1, 7).getValues();
-  
+
   vows.forEach((vow, index) => {
     const sender = vow[0];
     const recipient = vow[1];
@@ -1643,13 +1715,11 @@ function sendPrivateVows() {
     const status = vow[5];
     const type = vow[6];
 
-    // 4. Skip if it's a Morning message or already sent
     if (type === 'Morning') return;
     if (status === 'Sent' || !recipient || !message) return;
 
     let attachments = [];
-    
-    // 5. Attach the PDF
+
     if (pdfId) {
       try {
         const file = DriveApp.getFileById(pdfId);
@@ -1659,7 +1729,6 @@ function sendPrivateVows() {
       }
     }
 
-    // 6. Attach the Audio
     if (audioId) {
       try {
         const file = DriveApp.getFileById(audioId);
@@ -1669,7 +1738,6 @@ function sendPrivateVows() {
       }
     }
 
-    // 7. Send the email
     MailApp.sendEmail({
       to: recipient,
       subject: `For your eyes (and ears) only 💌`,
@@ -1678,8 +1746,7 @@ function sendPrivateVows() {
       </div>`,
       attachments: attachments
     });
-    
-    // 8. Mark as Sent in Column F
+
     vowsSheet.getRange(index + 2, 6).setValue('Sent');
   });
 }
@@ -1698,22 +1765,20 @@ function sendMorningMessage() {
 
   const weddingDate = new Date(weddingDateStr);
   const today = new Date();
-  
+
   const wDate = weddingDate.toISOString().split('T')[0];
   const tDate = today.toISOString().split('T')[0];
 
   if (!TEST_MODE) {
     if (wDate !== tDate) return;
-    // Only send between 5:00 AM and 8:00 AM
     if (today.getHours() < 5 || today.getHours() >= 8) return;
   }
 
   const lastRow = vowsSheet.getLastRow();
   if (lastRow < 2) return;
-  
-  // Read all columns (we added 'Type' at the end, so we read 7 columns now)
+
   const vows = vowsSheet.getRange(2, 1, lastRow - 1, 7).getValues();
-  
+
   vows.forEach((vow, index) => {
     const sender = vow[0];
     const recipient = vow[1];
@@ -1721,13 +1786,12 @@ function sendMorningMessage() {
     const pdfId = vow[3];
     const audioId = vow[4];
     const status = vow[5];
-    const type = vow[6]; // The new 'Type' column
+    const type = vow[6];
 
-    // Only process rows marked as "Morning", and only if not already sent
     if (type !== 'Morning' || status === 'Sent' || !recipient || !message) return;
 
     let attachments = [];
-    
+
     if (pdfId) {
       try {
         const file = DriveApp.getFileById(pdfId);
@@ -1746,16 +1810,15 @@ function sendMorningMessage() {
       }
     }
 
-MailApp.sendEmail({
-  to: recipient,
-  subject: `For my husband, on our wedding morning 💛`,
+    MailApp.sendEmail({
+      to: recipient,
+      subject: `For my husband, on our wedding morning 💛`,
       htmlBody: `<div style="font-family: 'Georgia', serif; font-size: 18px; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 30px; background-color: #faf9f7; border-radius: 10px; border: 1px solid #e8e4e0;">
         <p>${message.replace(/\n/g, '<br>')}</p>
       </div>`,
       attachments: attachments
     });
-    
-    // Mark as Sent so it doesn't send again
+
     vowsSheet.getRange(index + 2, 6).setValue('Sent');
   });
 }

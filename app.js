@@ -10,7 +10,7 @@ function getVendorSources() {
   return (state.schema || [])
     .filter(s => s.vendorKind)
     .filter(s => {
-      if (seen.has(s.sheet)) return false; 
+      if (seen.has(s.sheet)) return false;
       seen.add(s.sheet);
       return true;
     })
@@ -23,7 +23,8 @@ const VIRTUAL_NAV = [
   { route: '_team', label: 'Team', order: 15 },
   { route: '_vendors', label: 'Vendors', order: 55 },
   { route: '_gifts', label: 'Gifts & Cash', order: 65 },
-  { route: '_logistics', label: 'Logistics', order: 75 }
+  { route: '_logistics', label: 'Logistics', order: 75 },
+  { route: '_checkin', label: 'Check-in', order: 85 }
 ];
 
 // Short one-line explanations shown under each view's title
@@ -35,6 +36,7 @@ const SUBTITLES = {
   '_search': 'Searching across every sheet',
   '_gifts': 'Every gift and cash contribution, to thank and thanked',
   '_logistics': 'What we need to move, rent, and carry home',
+  '_checkin': 'Check guests in at the door — tap once per person',
 
   'Planning Schedule': 'Every task, from proposal to after-party',
   'Bridal List': 'Dowry, ceremony items, and traditions — grouped by section',
@@ -46,6 +48,22 @@ const SUBTITLES = {
   'Things to get to and from venue': 'Things to carry to the venue, and bring back',
   'Things to take back to new home': 'Things to move into the new home'
 };
+
+// ============================================================
+// USHER / WEDDING-DAY MODE
+// ============================================================
+
+const USHER_SECRET = 'weddingday';
+const USHER_ALLOWED_ROUTES = ['_checkin', '_team', 'Day-Of Timeline', '_sendday'];
+
+function getWeddingMode() {
+  const secret = localStorage.getItem('wedding_secret') || '';
+  return secret === USHER_SECRET ? 'usher' : 'couple';
+}
+
+function isUsherMode() {
+  return getWeddingMode() === 'usher';
+}
 
 function injectSubtitle() {
   const view = $('#view');
@@ -107,7 +125,7 @@ async function apiGetOverview(force) {
 }
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const GUEST_CACHE_TTL_MS = 60 * 1000;  // 60s — Guest List changes externally
+const GUEST_CACHE_TTL_MS = 60 * 1000;
 
 async function apiGetRows(sheetName, force) {
   const now = Date.now();
@@ -447,14 +465,14 @@ function renderField(field, value, compact = false) {
   const name = escapeHtml(field.name);
   const label = field.label || field.name;
   const type = field.type || 'text';
-  
+
   if (type === 'checkbox') {
     return `<label class="field field-checkbox" for="${id}">
       <input type="checkbox" id="${id}" name="${name}" ${isChecked(value) ? 'checked' : ''}>
       <span>${escapeHtml(label)}</span>
     </label>`;
   }
-  
+
   let input;
   if (field.options && field.options.length) {
     input = `<select id="${id}" name="${name}"><option value=""></option>
@@ -475,7 +493,7 @@ function renderField(field, value, compact = false) {
   } else {
     input = `<input id="${id}" name="${name}" type="${type}" value="${escapeHtml(value ?? '')}">`;
   }
-  
+
   const cls = compact ? 'field field-compact' : 'field';
   return `<div class="${cls}"><label for="${id}">${escapeHtml(label)}</label>${input}</div>`;
 }
@@ -524,6 +542,203 @@ async function render() {
   if (view) view.onclick = null;
   await renderView();
   injectSubtitle();
+}
+
+// ============================================================
+// VIEW: Check-in (new)
+// ============================================================
+
+async function renderCheckin() {
+  setStatus('Loading check-in…');
+  try {
+    const res = await apiGetRows('Guest List');
+    if (res.error) throw new Error(res.error);
+    const all = res.rows || [];
+
+    const guests = all.filter(r => {
+      const resp = String(r['Guest Response'] || '').trim();
+      return resp === 'Coming' || resp === 'Attended';
+    });
+
+    const groups = guests.filter(r => String(r['Group Name'] || '').trim() !== '');
+    const individuals = guests.filter(r => String(r['Group Name'] || '').trim() === '');
+
+    const individualsCheckedIn = individuals.filter(r =>
+      String(r['Check-in Status'] || '').trim() === 'Checked in'
+    ).length;
+
+    let groupCheckedIn = 0;
+    let groupTotal = 0;
+    groups.forEach(g => {
+      const total = Number(g['Number to expect'] || 0);
+      const remaining = Number(g['Check-ins Remaining'] || 0);
+      groupTotal += total;
+      groupCheckedIn += Math.max(0, total - remaining);
+    });
+
+    const totalCheckedIn = individualsCheckedIn + groupCheckedIn;
+    const totalExpected = individuals.length + groupTotal;
+
+    $('#view').innerHTML = `
+      <div class="checkin-header">
+        <div class="checkin-stats">
+          <span class="checkin-stat">
+            <strong>${totalCheckedIn}</strong> / ${totalExpected} checked in
+          </span>
+          <button class="btn-refresh-checkin" onclick="refreshCheckin()">↻ Refresh</button>
+        </div>
+        <input type="search"
+               id="checkin-search"
+               class="checkin-search"
+               placeholder="Search by name or group…"
+               oninput="filterCheckin(this.value)"
+               autocomplete="off">
+      </div>
+
+      <div class="checkin-section">
+        <h2>Individuals <small>(${individualsCheckedIn} / ${individuals.length})</small></h2>
+        <div class="checkin-list">
+          ${individuals.length === 0
+            ? '<p class="checkin-empty">No individuals marked Coming yet.</p>'
+            : individuals.map(renderCheckinRow).join('')}
+        </div>
+      </div>
+
+      <div class="checkin-section">
+        <h2>Groups <small>(${groupCheckedIn} / ${groupTotal})</small></h2>
+        <div class="checkin-list">
+          ${groups.length === 0
+            ? '<p class="checkin-empty">No group invites yet.</p>'
+            : groups.map(renderGroupRow).join('')}
+        </div>
+      </div>
+    `;
+
+    setStatus('Synced ' + new Date().toLocaleTimeString());
+  } catch (err) {
+    setStatus('Failed'); toast(err.message);
+  }
+}
+
+function renderCheckinRow(g) {
+  const checked = String(g['Check-in Status'] || '').trim() === 'Checked in';
+  const name = escapeHtml(g['Names'] || '(unnamed)');
+  const time = g['Check-in Time'] ? formatCheckinTime(g['Check-in Time']) : '';
+
+  return `
+    <div class="checkin-row ${checked ? 'checked' : ''}"
+         data-name="${escapeHtml(g['Names'] || '')}">
+      <span class="checkin-name">
+        ${name}
+        ${time ? `<small class="checkin-time">${time}</small>` : ''}
+      </span>
+      ${checked
+        ? `<span class="checkin-done">✓ Checked in</span>`
+        : `<button class="btn-checkin" onclick="checkInIndividual(${g._row})">✓ Check in</button>`
+      }
+    </div>
+  `;
+}
+
+function renderGroupRow(g) {
+  const total = Number(g['Number to expect'] || 0);
+  const remaining = Number(g['Check-ins Remaining'] || 0);
+  const checkedIn = Math.max(0, total - remaining);
+  const full = remaining <= 0;
+  const label = escapeHtml(g['Group Name'] || '(group)');
+
+  return `
+    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
+         data-name="${escapeHtml(g['Group Name'] || '')}">
+      <span class="checkin-name">
+        ${label}
+        <small>(${checkedIn} / ${total} checked in)</small>
+      </span>
+      <span class="checkin-actions">
+        ${full
+          ? `<span class="checkin-full">FULL</span>`
+          : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+1 Check in</button>`
+        }
+        ${checkedIn > 0
+          ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo last check-in">−1</button>`
+          : ''
+        }
+      </span>
+    </div>
+  `;
+}
+
+function formatCheckinTime(raw) {
+  try {
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return ''; }
+}
+
+async function checkInIndividual(row) {
+  try {
+    await apiWrite('update', 'Guest List', {
+      'Check-in Status': 'Checked in',
+      'Check-in Time': new Date().toISOString()
+    }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function checkInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const remaining = Number(g['Check-ins Remaining'] || 0);
+    if (remaining <= 0) {
+      toast('This group is full');
+      return;
+    }
+
+    await apiWrite('update', 'Guest List', {
+      'Check-ins Remaining': remaining - 1,
+      'Check-in Time': new Date().toISOString()
+    }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function undoCheckInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const remaining = Number(g['Check-ins Remaining'] || 0);
+    const total = Number(g['Number to expect'] || 0);
+    if (remaining >= total) return;
+
+    await apiWrite('update', 'Guest List', { 'Check-ins Remaining': remaining + 1 }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Undo failed: ' + err.message);
+  }
+}
+
+function filterCheckin(query) {
+  const q = String(query || '').toLowerCase().trim();
+  document.querySelectorAll('.checkin-row').forEach(el => {
+    const name = (el.dataset.name || '').toLowerCase();
+    el.style.display = !q || name.includes(q) ? '' : 'none';
+  });
+}
+
+function refreshCheckin() {
+  if (state.data && state.data['Guest List']) delete state.data['Guest List'];
+  if (state.dataTime) delete state.dataTime['Guest List'];
+  render();
 }
 
 // ============================================================
@@ -594,7 +809,7 @@ async function renderDayOfSchedule(schema) {
           <button class="btn btn-primary" id="dos-add">+ Add Item</button>
         </div>
       </div>
-      
+
       ${renderProgress(pct, 'Day-Of Progress')}
       <div id="dos-add-strip"></div>
 
@@ -612,11 +827,11 @@ async function renderDayOfSchedule(schema) {
             </div>
             <div class="ql-list">
               ${grouped[date].map(r => {
-            const id = rowId(r, schema);
-            const isDone = isChecked(r[doneCol]);
-            const timeStr = fmtTime(r[timeCol]);
+                const id = rowId(r, schema);
+                const isDone = isChecked(r[doneCol]);
+                const timeStr = fmtTime(r[timeCol]);
 
-            return `<div class="ql-row ${isDone ? 'done' : ''}" data-id="${escapeHtml(String(id))}" data-row="${r._row}">
+                return `<div class="ql-row ${isDone ? 'done' : ''}" data-id="${escapeHtml(String(id))}" data-row="${r._row}">
                   <div class="ql-row-main">
                     <button type="button" class="ql-check ${isDone ? 'on' : ''}" data-action="toggle">${isDone ? '✓' : ''}</button>
                     <div class="ql-row-info" data-action="expand">
@@ -627,7 +842,7 @@ async function renderDayOfSchedule(schema) {
                   </div>
                   ${state.expanded === schema.sheet + ':' + id ? renderInlineEditor(r, schema) : ''}
                 </div>`;
-          }).join('')}
+              }).join('')}
             </div>
           </div>`;
         }).join('')}
@@ -635,7 +850,7 @@ async function renderDayOfSchedule(schema) {
 
     bindRowInteractions(schema);
     $('#dos-add').onclick = () => showQuickAdd(schema, roles, $('#dos-add-strip'));
-    
+
     $('#dos-broadcast').onclick = async () => {
       if (!confirm('Email the Day-Of Schedule to yourselves?')) return;
       const res = await apiWrite('broadcastDayOf', 'Day-Of Timeline', null);
@@ -657,6 +872,7 @@ async function renderView() {
   if (state.route === '_team') return renderTeamPage();
   if (state.route === '_gifts') return renderGiftsCash();
   if (state.route === '_logistics') return renderLogistics();
+  if (state.route === '_checkin') return renderCheckin();
 
   const schema = currentSchema();
   if (!schema) { $('#view').innerHTML = '<h1>Not found</h1>'; return; }
@@ -705,7 +921,7 @@ async function renderOverview() {
 
     $('#view').innerHTML = `
       <h1>Overview</h1>
-      
+
       <div class="hero">
         <div class="hero-left">
           <div class="hero-couple">${escapeHtml(coupleName)}</div>
@@ -733,7 +949,7 @@ async function renderOverview() {
       ` : ''}
 
       <div class="overview-grid">
-        
+
         <div>
           <h2>Progress</h2>
           ${renderStats([
@@ -764,7 +980,7 @@ async function renderOverview() {
               const uGoal = stats.usd_savings_goal || 12500;
               const uRemaining = stats.usd_remaining || 0;
               const uPct = uGoal ? (uSaved / uGoal) * 100 : 0;
-              
+
               return `
                 <div class="stats" style="grid-template-columns: 1fr 1fr;">
                   <div class="stat editable-stat" data-key="usd_savings" data-label="USD Saved" title="Click to edit USD savings">
@@ -830,7 +1046,7 @@ async function renderOverview() {
             const hiddenKeys = ['contact_email', 'savings', 'cash_at_hand', 'usd_savings', 'usd_savings_goal'];
             const visibleItems = items.filter(it => !hiddenKeys.includes(it.key));
             if (visibleItems.length === 0) return '';
-            
+
             return `
               <details class="meta-accordion">
                 <summary>${escapeHtml(g)}</summary>
@@ -878,14 +1094,14 @@ function renderMetaRow(group, item) {
 
 function bindOverviewMeta(meta) {
   const view = $('#view'); if (!view) return;
-  
+
   view.onclick = async (e) => {
     const editableStat = e.target.closest('.editable-stat');
     if (editableStat && !editableStat.classList.contains('editing')) {
       const key = editableStat.dataset.key;
       const label = editableStat.dataset.label;
       const currentValue = meta[key] || '';
-      
+
       editableStat.classList.add('editing');
       editableStat.innerHTML = `
         <div class="stat-label">${label}</div>
@@ -907,13 +1123,13 @@ function bindOverviewMeta(meta) {
       const key = stat.dataset.key;
       const input = stat.querySelector('input');
       const newValue = input.value;
-      
+
       const res = await apiWrite('update', '_app_meta', { value: newValue }, key);
       if (res.error) return toast('Save failed: ' + res.error);
       toast('Saved');
       return renderOverview();
     }
-    
+
     const cancelStatBtn = e.target.closest('[data-action="cancel-stat"]');
     if (cancelStatBtn) {
       return renderOverview();
@@ -940,7 +1156,7 @@ function bindOverviewMeta(meta) {
       }
     }
   };
-  
+
   $$('.chip[data-currency]').forEach(chip => {
     chip.onclick = () => {
       state.filter._finance_currency = chip.dataset.currency;
@@ -1063,12 +1279,12 @@ async function renderTeamPage() {
         ? `<div class="ql-empty">${q ? 'No matches' : 'No team members yet'}</div>`
         : `<div class="contact-grid team-grid">
             ${filtered.map(t => {
-          const display = normalizePhone(t.phone);
-          const tel = telLink(display);
-          const wa = waLink(display);
-          const hasPhone = !!display;
-          return `<div class="contact-card team-card ${hasPhone ? '' : 'no-phone'}"
-                           data-row="${t._row}" data-role="${escapeHtml(t.role)}">
+              const display = normalizePhone(t.phone);
+              const tel = telLink(display);
+              const wa = waLink(display);
+              const hasPhone = !!display;
+              return `<div class="contact-card team-card ${hasPhone ? '' : 'no-phone'}"
+                               data-row="${t._row}" data-role="${escapeHtml(t.role)}">
                 <div class="contact-role">${escapeHtml(t.role)}</div>
                 ${t.contact ? `<div class="contact-name">${escapeHtml(t.contact)}</div>` : ''}
                 ${hasPhone ? `<div class="contact-phone">${escapeHtml(display)}</div>` : ''}
@@ -1085,7 +1301,7 @@ async function renderTeamPage() {
                   <button type="button" class="btn btn-ghost team-edit" data-row="${t._row}">✎ Edit</button>
                 </div>
               </div>`;
-        }).join('')}
+            }).join('')}
           </div>`}
     `;
 
@@ -1158,7 +1374,7 @@ async function renderToday() {
             <span class="today-card-count">${overdue.length}</span>
           </div>
           ${overdue.length === 0 ? '<div class="today-empty">Nothing overdue</div>' :
-        overdue.slice(0, 6).map(r => `
+            overdue.slice(0, 6).map(r => `
               <div class="today-row" data-task-row="${r._row}">
                 <span class="today-date">${escapeHtml(fmtDateShort(r[dateField]))}</span>
                 <span class="today-name">${escapeHtml(r[nameField] || '—')}</span>
@@ -1172,7 +1388,7 @@ async function renderToday() {
             <span class="today-card-count">${dueSoon.length}</span>
           </div>
           ${dueSoon.length === 0 ? '<div class="today-empty">Nothing this week</div>' :
-        dueSoon.slice(0, 6).map(r => `
+            dueSoon.slice(0, 6).map(r => `
               <div class="today-row" data-task-row="${r._row}">
                 <span class="today-date">${escapeHtml(fmtDateShort(r[dateField]))}</span>
                 <span class="today-name">${escapeHtml(r[nameField] || '—')}</span>
@@ -1186,7 +1402,7 @@ async function renderToday() {
             <span class="today-card-count">${pending.length}</span>
           </div>
           ${pending.length === 0 ? '<div class="today-empty">Everyone has answered</div>' :
-        pending.slice(0, 6).map(g => `
+            pending.slice(0, 6).map(g => `
               <div class="today-row">
                 <span class="today-name">${escapeHtml(g.Names || '—')}</span>
                 <span class="today-date">${escapeHtml(g.Category || '')}</span>
@@ -1200,7 +1416,7 @@ async function renderToday() {
             <span class="today-card-count">${depositsDue.length}</span>
           </div>
           ${depositsDue.length === 0 ? '<div class="today-empty">Nothing in the next 2 weeks</div>' :
-        depositsDue.slice(0, 6).map(b => `
+            depositsDue.slice(0, 6).map(b => `
               <div class="today-row">
                 <span class="today-date">${escapeHtml(fmtDateShort(b.date_next_deposit))}</span>
                 <span class="today-name">${escapeHtml(b.item || '—')}</span>
@@ -1281,11 +1497,11 @@ async function renderTimeline(schema) {
       </div>
 
       ${renderStats([
-      { label: 'Total', value: total },
-      { label: 'Done', value: doneCount },
-      { label: 'Open', value: total - doneCount },
-      ...(hasDates ? [{ label: 'Overdue', value: overdue, hint: overdue > 0 ? 'needs attention' : '' }] : [])
-    ])}
+        { label: 'Total', value: total },
+        { label: 'Done', value: doneCount },
+        { label: 'Open', value: total - doneCount },
+        ...(hasDates ? [{ label: 'Overdue', value: overdue, hint: overdue > 0 ? 'needs attention' : '' }] : [])
+      ])}
 
       ${renderProgress(pct, 'Overall progress')}
 
@@ -1299,9 +1515,9 @@ async function renderTimeline(schema) {
       </div>
       <div class="chips">
         ${[{ key: 'all', label: 'All' }, { key: 'open', label: 'Open' },
-      ...(hasDates ? [{ key: 'overdue', label: 'Overdue' }] : []),
-      { key: 'done', label: 'Done' }]
-        .map(c => `<button class="chip ${filter === c.key ? 'on' : ''}" data-filter="${c.key}">${escapeHtml(c.label)}</button>`).join('')}
+          ...(hasDates ? [{ key: 'overdue', label: 'Overdue' }] : []),
+          { key: 'done', label: 'Done' }]
+          .map(c => `<button class="chip ${filter === c.key ? 'on' : ''}" data-filter="${c.key}">${escapeHtml(c.label)}</button>`).join('')}
       </div>
       <div id="tl-add-strip"></div>
 
@@ -1455,7 +1671,7 @@ function bindTimelineEvents(schema, roles) {
 }
 
 // ============================================================
-// Shared row interaction binder (used by many views)
+// Shared row interaction binder
 // ============================================================
 
 function bindRowInteractions(schema, onExtraClick) {
@@ -1616,8 +1832,8 @@ async function renderQuickList(schema) {
         : `<div class="ql-progress-text ql-count">${rows.length} item${rows.length === 1 ? '' : 's'}</div>`}
       <div class="ql-list" id="ql-list">
         ${filtered.length === 0
-        ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing yet — tap <b>+ Add</b> to start'}</div>`
-        : renderGrouped(filtered, schema, roles, renderQuickRow)}
+          ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing yet — tap <b>+ Add</b> to start'}</div>`
+          : renderGrouped(filtered, schema, roles, renderQuickRow)}
       </div>`;
 
     bindRowInteractions(schema);
@@ -1676,7 +1892,7 @@ function renderQuickRow(row, schema, roles) {
 }
 
 // ============================================================
-// VIEW: Budget  (also used for Bridal List)
+// VIEW: Budget
 // ============================================================
 
 async function renderBudget(schema) {
@@ -1755,9 +1971,9 @@ async function renderBudget(schema) {
       <h2>Sections</h2>
       <div class="section-cards">
         ${Object.entries(bySection).map(([name, sec]) => {
-        const used = sec.budgeted ? (sec.actual / sec.budgeted) * 100 : 0;
-        const over = sec.actual > sec.budgeted && sec.budgeted > 0;
-        return `<div class="section-card">
+          const used = sec.budgeted ? (sec.actual / sec.budgeted) * 100 : 0;
+          const over = sec.actual > sec.budgeted && sec.budgeted > 0;
+          return `<div class="section-card">
             <div class="section-name">${escapeHtml(name)}</div>
             <div class="section-numbers">
               <span class="spent">${money(sec.actual)}</span>
@@ -1767,16 +1983,16 @@ async function renderBudget(schema) {
             ${over ? `<div class="over-badge">Over by ${money(sec.actual - sec.budgeted)}</div>` : ''}
 <div class="section-items">
   ${sec.items.map((it, i) => {
-          const hiddenClass = i >= 5 ? ' hidden-until-expand' : '';
-          return renderBudgetItem(it, rows, schema).replace(
-            'class="budget-item',
-            `class="budget-item${hiddenClass}`
-          );
-        }).join('')}
+            const hiddenClass = i >= 5 ? ' hidden-until-expand' : '';
+            return renderBudgetItem(it, rows, schema).replace(
+              'class="budget-item',
+              `class="budget-item${hiddenClass}`
+            );
+          }).join('')}
   ${sec.items.length > 5 ? `<div class="more more-expand">+ ${sec.items.length - 5} more</div>` : ''}
 </div>
           </div>`;
-      }).join('')}
+        }).join('')}
       </div>`;
 
     const cols = schema.columns || [];
@@ -1798,7 +2014,7 @@ async function renderBudget(schema) {
 
       const availableSections = Object.keys(bySection).filter(s => s !== 'Other');
       let sectionField = null;
-      
+
       if (sectionColName) {
         sectionField = { name: sectionColName, label: 'Section', options: availableSections };
       } else if (availableSections.length > 0) {
@@ -1826,10 +2042,10 @@ async function renderBudget(schema) {
         const action = e.target.dataset.action;
         if (action === 'cancel') { strip.innerHTML = ''; return; }
         if (action !== 'create') return;
-        
+
         const data = readForm(form);
         if (itemColName && !data[itemColName]) return toast('Item is required');
-        
+
         const res = await apiWrite('create', schema.sheet, data);
         if (res.error) return toast('Add failed: ' + res.error);
         toast('Added'); strip.innerHTML = ''; render();
@@ -1884,7 +2100,7 @@ function renderBudgetItem(row, allRows, schema) {
     <div class="bi-amounts">
       <span>${money(actual || budgeted)}</span>
       ${fullyPaid ? '<span class="pill pill-green">Paid</span>'
-      : paid > 0 ? `<span class="pill pill-amber">${money(actual - paid)} due</span>` : ''}
+        : paid > 0 ? `<span class="pill pill-amber">${money(actual - paid)} due</span>` : ''}
     </div>
   </div>`;
 }
@@ -2019,8 +2235,8 @@ async function renderGuests(schema) {
         <input type="search" id="g-search" placeholder="Search guests…" value="${escapeHtml(state.search[schema.sheet] || '')}">
         <div class="chips">
           ${respFilters.map(f =>
-      `<button class="chip chip-resp ${activeResp === f ? 'on' : ''}" data-resp-filter="${escapeHtml(f)}">${escapeHtml(f)}</button>`
-    ).join('')}
+            `<button class="chip chip-resp ${activeResp === f ? 'on' : ''}" data-resp-filter="${escapeHtml(f)}">${escapeHtml(f)}</button>`
+          ).join('')}
         </div>
       </div>
       ${presentBuckets.length ? `<div class="chips">
@@ -2030,8 +2246,8 @@ async function renderGuests(schema) {
       <div id="g-add-strip"></div>
       <div class="ql-list" id="g-list">
         ${filtered.length === 0
-        ? `<div class="ql-empty">${q || activeCat !== 'All' ? 'No matches' : 'No guests yet'}</div>`
-        : filtered.map(r => renderGuestRow(r, schema, { nameCol, catCol, respCol })).join('')}
+          ? `<div class="ql-empty">${q || activeCat !== 'All' ? 'No matches' : 'No guests yet'}</div>`
+          : filtered.map(r => renderGuestRow(r, schema, { nameCol, catCol, respCol })).join('')}
       </div>`;
 
     const search = $('#g-search');
@@ -2149,7 +2365,7 @@ async function renderGiftsCash() {
     const gifts = (gRes.rows || [])
       .filter(r => String(r['Name of Person'] || '').trim() !== '')
       .map(r => ({ ...r, _kind: 'gift' }));
-      
+
     const cash = (cRes.rows || [])
       .filter(r => String(r['Name of Person'] || '').trim() !== '')
       .map(r => ({ ...r, _kind: 'cash' }));
@@ -2173,7 +2389,7 @@ async function renderGiftsCash() {
     if (activeKind === 'Cash')  rows = cash;
     if (activeThanks === 'Pending')  rows = rows.filter(r => !isChecked(r['Said Thank You']));
     if (activeThanks === 'Thanked') rows = rows.filter(r => isChecked(r['Said Thank You']));
-    
+
     if (q) {
       rows = rows.filter(r =>
         Object.values(r).some(v => String(v).toLowerCase().includes(q))
@@ -2211,9 +2427,9 @@ async function renderGiftsCash() {
       .filter(curr => currencyTotals[curr] > 0)
       .map(curr => {
         const symbol = currencySymbols[curr] || curr + ' ';
-        const formatted = curr === 'NGN' 
-          ? money(currencyTotals[curr]) 
-          : symbol + currencyTotals[curr].toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+        const formatted = curr === 'NGN'
+          ? money(currencyTotals[curr])
+          : symbol + currencyTotals[curr].toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         return `<span style="
           display: inline-block;
           background: var(--success-soft);
@@ -2233,7 +2449,7 @@ async function renderGiftsCash() {
         <h1>Gifts &amp; Cash</h1>
         <button class="btn btn-primary" id="gc-add">+ Add</button>
       </div>
-      
+
       ${currencyBadges ? `
         <div style="
           display: flex;
@@ -2250,26 +2466,26 @@ async function renderGiftsCash() {
           ${currencyBadges}
         </div>
       ` : ''}
-      
+
       ${renderStats([
         { label: 'Gifts',     value: gifts.length },
         { label: 'Cash gifts', value: cash.length },
         { label: 'To thank',   value: pending.length, hint: pending.length ? 'needs action' : 'all caught up' },
         { label: 'Thanked',    value: `${thanked.length} / ${allRows.length}` }
       ])}
-      
+
       ${allRows.length ? renderProgress((thanked.length / allRows.length) * 100, 'Acknowledged') : ''}
-      
+
       <div class="ql-controls">
         <input type="search" id="gc-search" placeholder="Search names, gifts, amounts…" value="${escapeHtml(state.search._gifts_cash || '')}">
       </div>
-      
+
       <div class="chips">
         ${['All', 'Gifts', 'Cash'].map(k =>
           `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${k}">${k}</button>`
         ).join('')}
       </div>
-      
+
       <div class="chips">
         ${[
           { key: 'All',     label: `All (${allRows.length})` },
@@ -2280,9 +2496,9 @@ async function renderGiftsCash() {
                     data-thanks="${c.key}">${escapeHtml(c.label)}</button>`
         ).join('')}
       </div>
-      
+
       <div id="gc-add-strip"></div>
-      
+
       <div class="ql-list" id="gc-list">
         ${rows.length === 0
           ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing yet'}</div>`
@@ -2380,12 +2596,12 @@ function renderGiftsCashRow(row, schema) {
   const checked  = isChecked(row['Said Thank You']);
   const name     = row['Name of Person'] || '—';
   const isGift   = row._kind === 'gift';
-  
+
   const amount   = row['Amount'];
   const currency = row['Currency'] || 'NGN';
   const original = row['Original Amount'];
   const converted = row['Converted Naira'];
-  
+
   let amountDisplay = '';
   if (!isGift) {
     if (currency !== 'NGN' && currency !== '') {
@@ -2517,7 +2733,7 @@ function showGiftsCashAdd() {
 }
 
 // ============================================================
-// VIEW: Logistics (Venue + New Home + Rentals merged)
+// VIEW: Logistics
 // ============================================================
 
 async function renderLogistics() {
@@ -2532,11 +2748,11 @@ async function renderLogistics() {
     const venue = (vRes.rows || [])
       .filter(r => String(r['Item'] || '').trim() !== '')
       .map(r => ({ ...r, _destination: 'venue' }));
-      
+
     const home = (nRes.rows || [])
       .filter(r => String(r['Item'] || '').trim() !== '')
       .map(r => ({ ...r, _destination: 'home' }));
-      
+
     const rentals = (rRes.rows || [])
       .filter(r => String(r['Item'] || '').trim() !== '')
       .map(r => ({ ...r, _destination: 'rental' }));
@@ -2556,7 +2772,7 @@ async function renderLogistics() {
     if (activeKind === 'Venue')   rows = venue;
     if (activeKind === 'New home') rows = home;
     if (activeKind === 'Rentals')  rows = rentals;
-    
+
     if (q) {
       rows = rows.filter(r =>
         Object.values(r).some(v => String(v).toLowerCase().includes(q))
@@ -2572,7 +2788,7 @@ async function renderLogistics() {
       'At new home': 5,
       'Returned home': 6
     };
-    
+
     rows.sort((a, b) => {
       if (a._destination === 'rental' && b._destination === 'rental') {
         const aR = isChecked(a['Returned']);
@@ -2580,7 +2796,7 @@ async function renderLogistics() {
         if (aR !== bR) return aR ? 1 : -1;
         return (a._row || 0) - (b._row || 0);
       }
-      
+
       const sa = statusOrder[a['Status']] ?? 99;
       const sb = statusOrder[b['Status']] ?? 99;
       if (sa !== sb) return sa - sb;
@@ -2596,25 +2812,25 @@ async function renderLogistics() {
         <h1>Logistics</h1>
         <button class="btn btn-primary" id="lg-add">+ Add item</button>
       </div>
-      
+
       ${renderStats([
         { label: 'Venue — open',     value: venueOpen, hint: `${venue.length} total` },
         { label: 'New home — open',  value: homeOpen,  hint: `${home.length} total` },
         { label: 'Rentals — due back', value: rentalsOpen, hint: `${rentals.length} total` }
       ])}
-      
+
       <div class="ql-controls">
         <input type="search" id="lg-search" placeholder="Search items…" value="${escapeHtml(state.search._logistics || '')}">
       </div>
-      
+
       <div class="chips">
         ${['All', 'Venue', 'New home', 'Rentals'].map(k =>
           `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${k}">${k}</button>`
         ).join('')}
       </div>
-      
+
       <div id="lg-add-strip"></div>
-      
+
       <div class="ql-list" id="lg-list">
         ${rows.length === 0
           ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing here yet'}</div>`
@@ -2650,11 +2866,11 @@ async function renderLogistics() {
       if (!rowEl) return;
       const id        = rowEl.dataset.id;
       const sheetName = rowEl.dataset.sheet;
-      
+
       let schema = vSchema;
       if (sheetName === 'Things to take back to new home') schema = hSchema;
       if (sheetName === 'Rentals Tracker') schema = rSchema;
-      
+
       if (!schema) return;
       const action = e.target.closest('[data-action]')?.dataset.action;
 
@@ -2680,11 +2896,11 @@ async function renderLogistics() {
         const rowEl = sel.closest('.ql-row');
         const id = rowEl.dataset.id;
         const sheetName = rowEl.dataset.sheet;
-        const newValue = sel.value; 
-        
+        const newValue = sel.value;
+
         let schema = vSchema;
         let payload = {};
-        
+
         if (sheetName === 'Rentals Tracker') {
           schema = rSchema;
           payload = { 'Returned': newValue === 'true' };
@@ -2692,18 +2908,18 @@ async function renderLogistics() {
           if (sheetName === 'Things to take back to new home') schema = hSchema;
           payload = { 'Status': newValue };
         }
-        
+
         sel.disabled = true;
-        
+
         const res = await apiWrite('update', schema.sheet, payload, id, rowEl.dataset.row);
-        
+
         if (res.error) {
           toast('Save failed: ' + res.error);
-          sel.value = sel.dataset.prev; 
+          sel.value = sel.dataset.prev;
           sel.disabled = false;
         } else {
           toast('Status updated');
-          renderLogistics(); 
+          renderLogistics();
         }
       };
     });
@@ -2720,44 +2936,44 @@ function renderLogisticsRow(row, schema, destination) {
   const key      = schema.sheet + ':' + id;
   const expanded = state.expanded === key;
   const name     = row['Item'] || '—';
-  
+
   let metaHtml = '';
   let isDone = false;
 
   if (destination === 'rental') {
     isDone = isChecked(row['Returned']);
-    
+
     const qty = row['Quantity'] ? `<span class="pill">Qty: ${row['Quantity']}</span>` : '';
     const vendor = row['Vendor/Person'] ? `<span class="pill">🏢 ${escapeHtml(row['Vendor/Person'])}</span>` : '';
     const returnDateRaw = row['Date of Expected Return'];
     const returnTimeRaw = row['Time to return'];
-    
+
     let dateHtml = '';
     if (returnDateRaw) {
       const d = parseSheetDate(returnDateRaw);
       const daysLeft = daysUntil(returnDateRaw);
-      
-      let dateStr = d ? d.toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+
+      let dateStr = d ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '';
       const timeStr = fmtTime(returnTimeRaw);
-      
+
       if (timeStr) dateStr += ` at ${timeStr}`;
-      
+
       let dateClass = '';
       if (!isDone && daysLeft !== null) {
         if (daysLeft < 0) dateClass = 'pill-red';
         else if (daysLeft === 0) dateClass = 'pill-amber';
       }
-      
+
       dateHtml = `<span class="pill ${dateClass}">📅 Due ${dateStr}</span>`;
     }
-    
+
     const statusHtml = `
       <select class="logistics-status-select" data-action="update-status" data-prev="${isDone}">
         <option value="false" ${!isDone ? 'selected' : ''}>Needs return</option>
         <option value="true" ${isDone ? 'selected' : ''}>Returned</option>
       </select>
     `;
-    
+
     metaHtml = `
       <span class="pill" style="background:#eef0fb; color:#1e2a6a;">📦 Rental</span>
       ${statusHtml}
@@ -2765,16 +2981,16 @@ function renderLogisticsRow(row, schema, destination) {
       ${vendor}
       ${dateHtml}
     `;
-    
+
   } else {
-    const badge = destination === 'venue' 
+    const badge = destination === 'venue'
       ? '<span class="pill">🏛 Venue run</span>'
       : '<span class="pill">🏠 New home</span>';
-      
+
     const status = row['Status'] || 'Not started';
     isDone = status === 'Returned home' || status === 'At new home';
-    
-    const statuses = destination === 'venue' 
+
+    const statuses = destination === 'venue'
       ? ['Not started', 'Packed for venue', 'Taken to venue', 'Packed for home', 'Returned home']
       : ['Not started', 'Packed', 'At new home'];
 
@@ -2783,10 +2999,10 @@ function renderLogisticsRow(row, schema, destination) {
         ${statuses.map(s => `<option value="${s}" ${s === status ? 'selected' : ''}>${s}</option>`).join('')}
       </select>
     `;
-    
+
     const person = row['Person Responsible'] ? `<span class="pill">${escapeHtml(row['Person Responsible'])}</span>` : '';
     const location = row['Last known Location'] || row['Location'] ? `<span class="pill">📍 ${escapeHtml(row['Last known Location'] || row['Location'])}</span>` : '';
-    
+
     metaHtml = `
       ${badge}
       ${statusHtml}
@@ -2800,7 +3016,7 @@ function renderLogisticsRow(row, schema, destination) {
               data-row="${row._row}"
               data-sheet="${escapeHtml(schema.sheet)}">
     <div class="ql-row-main">
-      
+
       <div class="ql-row-info" data-action="expand">
         <div class="ql-row-name">${escapeHtml(name)}</div>
         <div class="ql-row-meta">
@@ -2878,7 +3094,7 @@ function showLogisticsAdd(vSchema, hSchema, rSchema) {
 }
 
 // ============================================================
-// VIEW: Vendors (merged from 4 source sheets)
+// VIEW: Vendors
 // ============================================================
 
 async function renderVendors() {
@@ -2903,7 +3119,7 @@ async function renderVendors() {
     const q = (state.search._vendors || '').toLowerCase();
 
     let filtered = named;
-    
+
     const chosenStages = [
       'Chosen/Approved', 'Contract Sent', 'Contract Received', 'Contract Signed',
       'Contract Returned', 'Deposit Made', 'Shipped', 'Arrived', 'Picked Up'
@@ -2932,17 +3148,17 @@ async function renderVendors() {
           <button class="btn btn-primary" id="v-add">+ Add vendor</button>
         </div>
       </div>
-      
+
       <div id="v-add-strip"></div>
 
       <div class="ql-controls">
         <input type="search" id="v-search" placeholder="Search vendors, types, phones…" value="${escapeHtml(state.search._vendors || '')}">
       </div>
-      
+
       <div class="chips">
         ${kinds.map(k => `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${escapeHtml(k)}">${escapeHtml(k)}</button>`).join('')}
       </div>
-      
+
       <div class="chips" style="margin-top:-4px;">
         <button class="chip ${activeStatus === 'Active' ? 'on' : ''}" data-status="Active">Active (No Cuts)</button>
         <button class="chip ${activeStatus === 'Chosen' ? 'on' : ''}" data-status="Chosen">Chosen/Approved</button>
@@ -2958,11 +3174,11 @@ async function renderVendors() {
 
     const search = $('#v-search');
     if (search) search.oninput = debounce(() => { state.search._vendors = search.value; renderVendors(); }, 200);
-    
+
     $$('.chip[data-kind]').forEach(chip => {
       chip.onclick = () => { state.filter._vendors = chip.dataset.kind; renderVendors(); };
     });
-    
+
     $$('.chip[data-status]').forEach(chip => {
       chip.onclick = () => { state.filter._vendors_status = chip.dataset.status; renderVendors(); };
     });
@@ -3354,20 +3570,25 @@ function renderNav() {
     'SolarCalc'
   ];
 
+  const usher = isUsherMode();
+
   const items = [];
   VIRTUAL_NAV.forEach(v => {
     if (state.postWedding && !['_gifts', '_logistics'].includes(v.route)) return;
+    if (usher && !USHER_ALLOWED_ROUTES.includes(v.route)) return;
     items.push({ route: v.route, label: v.label, order: v.order });
   });
-  
+
   state.schema
     .filter(s => s.visible && s.type !== 'link' && !HIDDEN_SHEETS.includes(s.sheet))
     .forEach(s => {
-      if (state.postWedding) return; 
+      if (state.postWedding) return;
+      if (usher && !USHER_ALLOWED_ROUTES.includes(s.sheet)) return;
       items.push({ route: s.sheet, label: s.label, order: s.sortOrder });
     });
-    
+
   state.schema.filter(s => s.type === 'link').forEach(s => {
+    if (usher) return; // ushers don't get external links
     items.push({ route: '__link__' + s.sheet, label: s.label + ' ↗', order: s.sortOrder, url: s.url });
   });
 
@@ -3380,9 +3601,20 @@ function renderNav() {
     const active = state.route === it.route ? 'class="active"' : '';
     return `<a href="#/${encodeURIComponent(it.route)}" ${active}>${escapeHtml(it.label)}</a>`;
   }).join('');
-  
+
+  // Usher mode badge at the bottom of the sidebar
+  if (usher) {
+    const badge = document.createElement('div');
+    badge.className = 'usher-badge';
+    badge.textContent = '🎟️ Usher mode';
+    nav.appendChild(badge);
+  }
+
   const footer = $('.sidebar-footer');
   if (footer && !$('#mode-toggle')) {
+    // Ushers don't get the Post-Wedding toggle
+    if (usher) return;
+
     const btn = document.createElement('button');
     btn.id = 'mode-toggle';
     btn.className = 'btn btn-ghost';
@@ -3533,8 +3765,17 @@ async function startApp() {
       return;
     }
 
+    // Route: ushers land on Check-in, couple lands on Overview (or their hash)
+    const usher = isUsherMode();
     const hash = location.hash.replace('#/', '');
-    state.route = hash ? decodeURIComponent(hash) : '_overview';
+    if (usher) {
+      state.route = '_checkin';
+      location.hash = '#/_checkin';
+    } else if (hash) {
+      state.route = decodeURIComponent(hash);
+    } else {
+      state.route = '_overview';
+    }
 
     renderNav();
     bindGlobalSearch();
@@ -3560,7 +3801,7 @@ if (refreshBtn) refreshBtn.onclick = () => {
 const lockBtn = $('#lock-btn');
 if (lockBtn) lockBtn.onclick = () => {
   localStorage.removeItem('wedding_secret');
-  location.reload(); 
+  location.reload();
 };
 
 boot();
