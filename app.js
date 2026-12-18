@@ -1923,13 +1923,11 @@ async function renderBudget(schema) {
     const getA = r => num(pick(r, 'actual', 'Actual', 'Actual Cost'));
     const getD = r => num(pick(r, 'deposit', 'Deposit', 'Paid', 'Deposit Made'));
     const sectionOf = r => pick(r, 'section', 'Section', '_section') || 'Other';
-    const itemOf = r => pick(r, 'item', 'Item', roles.nameField);
 
     const totalBudgeted = rows.reduce((s, r) => s + getB(r), 0);
     const totalActual = rows.reduce((s, r) => s + getA(r), 0);
     const totalPaid = rows.reduce((s, r) => s + getD(r), 0);
     const outstanding = totalActual - totalPaid;
-    const remaining = totalBudgeted - totalActual;
 
     const bySection = {};
     rows.forEach(r => {
@@ -2053,9 +2051,37 @@ async function renderBudget(schema) {
     };
 
     $$('.budget-item[data-row]').forEach(el => {
-      el.onclick = () => {
+      el.onclick = async (e) => {
         const row = rows.find(r => r._row === Number(el.dataset.row));
         if (!row) return;
+
+        // If the click is on the checkbox, toggle without opening the editor
+        const check = e.target.closest('[data-action="toggle-check"]');
+        if (check) {
+          e.stopPropagation();
+          const field = check.dataset.field;
+          const currentVal = isChecked(row[field]);
+          const newVal = !currentVal;
+          // Optimistic UI
+          row[field] = newVal;
+          check.classList.toggle('on', newVal);
+          check.textContent = newVal ? '✓' : '';
+          el.classList.toggle('done', newVal);
+          // Write to backend
+          const res = await apiWrite('update', schema.sheet, { [field]: newVal },
+            rowId(row, schema), row._row);
+          if (res.error) {
+            // Revert on failure
+            row[field] = currentVal;
+            check.classList.toggle('on', currentVal);
+            check.textContent = currentVal ? '✓' : '';
+            el.classList.toggle('done', currentVal);
+            toast('Save failed: ' + res.error);
+          }
+          return;
+        }
+
+        // Otherwise, open the editor
         state.expanded = schema.sheet + ':' + rowId(row, schema);
         const card = el.closest('.section-card');
         card.querySelector('.section-items').innerHTML =
@@ -2095,7 +2121,18 @@ function renderBudgetItem(row, allRows, schema) {
   const paid = num(pick(row, 'deposit', 'Deposit', 'Paid', 'Deposit Made'));
   const over = actual > budgeted && budgeted > 0;
   const fullyPaid = actual > 0 && paid >= actual;
-  return `<div class="budget-item ${over ? 'over' : ''}" data-row="${row._row}">
+
+  // Show a checkbox if the row has a `done` field (New Home does; Budget doesn't)
+  const roles = detectFieldRoles(schema);
+  const hasDone = roles.checkField && row[roles.checkField] !== undefined;
+  const isDone = hasDone && isChecked(row[roles.checkField]);
+  const checkField = hasDone ? roles.checkField : '';
+
+  return `<div class="budget-item ${over ? 'over' : ''} ${isDone ? 'done' : ''}" data-row="${row._row}">
+    ${hasDone ? `<button type="button" class="ql-check budget-check ${isDone ? 'on' : ''}"
+                         data-action="toggle-check"
+                         data-field="${escapeHtml(checkField)}"
+                         data-row="${row._row}">${isDone ? '✓' : ''}</button>` : ''}
     <div class="bi-name">${escapeHtml(pick(row, 'item', 'Item') || '—')}</div>
     <div class="bi-amounts">
       <span>${money(actual || budgeted)}</span>
