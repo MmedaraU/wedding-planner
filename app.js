@@ -5,10 +5,15 @@
 const CONFIG = window.WEDDING_CONFIG;
 
 // Vendor sources are derived from _app_config at runtime.
-// Any row with a value in the `vendorKind` column is treated as a vendor source.
 function getVendorSources() {
+  const seen = new Set();
   return (state.schema || [])
     .filter(s => s.vendorKind)
+    .filter(s => {
+      if (seen.has(s.sheet)) return false;
+      seen.add(s.sheet);
+      return true;
+    })
     .map(s => ({ sheet: s.sheet, kind: s.vendorKind }));
 }
 
@@ -18,7 +23,8 @@ const VIRTUAL_NAV = [
   { route: '_team', label: 'Team', order: 15 },
   { route: '_vendors', label: 'Vendors', order: 55 },
   { route: '_gifts', label: 'Gifts & Cash', order: 65 },
-  { route: '_logistics', label: 'Logistics', order: 75 }
+  { route: '_logistics', label: 'Logistics', order: 75 },
+  { route: '_checkin', label: 'Check-in', order: 85 }
 ];
 
 // Short one-line explanations shown under each view's title
@@ -28,31 +34,45 @@ const SUBTITLES = {
   '_vendors': 'Every supplier, grouped by pipeline stage',
   '_team': 'Everyone working on the wedding, with contacts and quantities',
   '_search': 'Searching across every sheet',
+  '_gifts': 'Every gift and cash contribution, to thank and thanked',
+  '_logistics': 'What we need to move, rent, and carry home',
+  '_checkin': 'Check guests in at the door — tap once per person',
 
   'Planning Schedule': 'Every task, from proposal to after-party',
   'Bridal List': 'Dowry, ceremony items, and traditions — grouped by section',
   'Rentals Tracker': "What we're borrowing, and when it goes back",
   'budget_flat': 'Every naira in, every naira out',
-  'Guest List': "Who's coming, who's pending, who still needs an invite",
+  'Guest List': "Who's coming, who's pending",
   'Gifts Received': "Presents received, and who's been thanked",
   'Cash Contributions': 'Contributions received, and who\'s been thanked',
   'Things to get to and from venue': 'Things to carry to the venue, and bring back',
   'Things to take back to new home': 'Things to move into the new home'
 };
 
+// ============================================================
+// USHER / WEDDING-DAY MODE
+// ============================================================
+
+const USHER_SECRET = 'weddingday';
+const USHER_ALLOWED_ROUTES = ['_checkin', '_team', 'Day-Of Timeline', '_sendday'];
+
+function getWeddingMode() {
+  const secret = localStorage.getItem('wedding_secret') || '';
+  return secret === USHER_SECRET ? 'usher' : 'couple';
+}
+
+function isUsherMode() {
+  return getWeddingMode() === 'usher';
+}
+
 function injectSubtitle() {
   const view = $('#view');
   if (!view) return;
-
-  // Remove any stale subtitle from a previous render
   view.querySelectorAll('.view-subtitle').forEach(el => el.remove());
-
   const text = SUBTITLES[state.route];
   if (!text) return;
-
   const h1 = view.querySelector('h1');
   if (!h1) return;
-
   const p = document.createElement('p');
   p.className = 'view-subtitle';
   p.textContent = text;
@@ -68,7 +88,9 @@ const state = {
   expanded: null,
   globalSearch: '',
   previousRoute: null,
-  booted: false
+  booted: false,
+  postWedding: localStorage.getItem('postWedding') === '1',
+  pendingExpand: null
 };
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -101,8 +123,9 @@ async function apiGetOverview(force) {
   }
   return res;
 }
+
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const GUEST_CACHE_TTL_MS = 60 * 1000;  // 60s — Guest List changes externally
+const GUEST_CACHE_TTL_MS = 60 * 1000;
 
 async function apiGetRows(sheetName, force) {
   const now = Date.now();
@@ -138,13 +161,9 @@ async function apiWrite(action, sheetName, data, id, row) {
     body
   })).json();
   if (!res.error) {
-    // Always drop the cache for the sheet that was written to
     delete state.data[sheetName];
     delete state.dataTime?.[sheetName];
 
-    // Anything that feeds the Overview payload must also blow away the
-    // cached __overview, otherwise the UI keeps showing stale data for
-    // up to CACHE_TTL_MS (5 minutes).
     const affectsOverview =
       action === 'updateTeam' ||
       action === 'deleteTeam' ||
@@ -184,10 +203,16 @@ function money(n) {
   if (!num) return '₦0';
   return '₦' + num.toLocaleString();
 }
+
+function usd(n) {
+  const num = Number(n || 0);
+  if (!num) return '$0.00';
+  return '$' + num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 function parseSheetDate(val) {
   if (val == null || val === '') return null;
   const s = String(val);
-  // Match YYYY-MM-DD optionally followed by HH:MM(:SS)?
   const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/);
   if (m) {
     const y = Number(m[1]);
@@ -201,21 +226,25 @@ function parseSheetDate(val) {
   const d = new Date(s);
   return isNaN(d) ? null : d;
 }
+
 function fmtDate(val) {
   const d = parseSheetDate(val);
   if (!d) return '';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
+
 function fmtDateShort(val) {
   const d = parseSheetDate(val);
   if (!d) return '';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
+
 function fmtLongDate(val) {
   const d = parseSheetDate(val);
   if (!d) return val ? String(val) : '—';
   return d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 }
+
 function toISODate(val) {
   const d = parseSheetDate(val);
   if (!d) return '';
@@ -243,20 +272,20 @@ function daysUntil(val) {
   target.setHours(0, 0, 0, 0);
   return Math.round((target - today) / 86400000);
 }
+
 function isChecked(v) {
   return v === true || v === 'TRUE' || v === 'true'
     || v === 'Yes' || v === 'yes' || v === 1;
 }
+
 function debounce(fn, ms) {
   let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
+
 function rowId(row, schema) {
   const idField = (schema.columns || [])[schema.idColumn - 1];
-  // Skip if the "ID" column is actually the checkbox column
   if (idField && idField !== schema.checkField) {
     const val = row[idField];
-    // getDisplayValues() returns booleans as strings "TRUE"/"FALSE",
-    // so we must catch both real booleans and their string forms.
     const s = String(val ?? '').trim().toLowerCase();
     if (s && s !== 'true' && s !== 'false') {
       return val;
@@ -264,48 +293,49 @@ function rowId(row, schema) {
   }
   return row._row;
 }
+
 function pick(row, ...keys) {
   for (const k of keys) {
     if (row[k] !== undefined && row[k] !== '') return row[k];
   }
-  // case-insensitive fallback
   const lower = keys.map(k => k.toLowerCase());
   for (const k of Object.keys(row)) {
     if (lower.includes(k.toLowerCase()) && row[k] !== '' && row[k] !== undefined) return row[k];
   }
   return '';
 }
+
 function formatPhone(raw) {
   if (!raw) return '';
   return String(raw).split(/[,;\s]+/)[0].replace(/\D/g, '');
 }
+
 function telLink(raw) {
   const p = formatPhone(raw); if (!p) return '';
   const intl = p.startsWith('0') ? '234' + p.slice(1) : p;
   return 'tel:+' + intl;
 }
+
 function waLink(raw) {
   const p = formatPhone(raw); if (!p) return '';
   const intl = p.startsWith('0') ? '234' + p.slice(1) : p;
   return 'https://wa.me/' + intl;
 }
+
 function pluralize(n, s) { return n + ' ' + s + (n === 1 ? '' : 's'); }
 
 function normalizePhone(raw) {
   if (!raw) return '';
   const s = String(raw).trim();
   const digits = s.replace(/\D/g, '');
-  // Nigerian mobile: 10 digits starting 7/8/9 → prepend 0
   if (digits.length === 10 && /^[789]/.test(digits)) return '0' + digits;
-  // 13 digits starting 234 → already international
   if (digits.length === 13 && digits.startsWith('234')) return '0' + digits.slice(3);
   return s;
 }
+
 function fmtTime(val) {
   if (!val) return '';
   const s = String(val);
-
-  // Matches "HH:mm" anywhere in the string (e.g., "2028-12-14 14:30:00" or "12/14/2028 08:00")
   const match = s.match(/\b(\d{1,2}):(\d{2})/);
   if (match) {
     let hours = Number(match[1]);
@@ -315,9 +345,9 @@ function fmtTime(val) {
     hours = hours ? hours : 12;
     return `${hours}:${minutes} ${ampm}`;
   }
-
   return '';
 }
+
 // ============================================================
 // Field role detection (resilient)
 // ============================================================
@@ -327,14 +357,12 @@ const NAME_RE = /\b(name|names|item|task|thing|vendor|description|title|guest|co
 const STATUS_RE = /\b(status|stage|response|state|category)\b/i;
 const DATE_RE = /\b(date|due|when|deadline|time)\b/i;
 
-// Additional patterns that flag a row as a section header, even when not ALL CAPS.
-// Matches things like "Part 1: ...", "Section 2", "Chapter III", "A. Something".
 const SECTION_PATTERNS = [
   /^part\s+[\dIVX]+/i,
   /^section\s+[\dIVX]+/i,
   /^chapter\s+[\dIVX]+/i,
-  /^[A-Z]\.\s+\S/,          // "A. Something"
-  /^\d+\.\s+[A-Z]/          // "1. Something"
+  /^[A-Z]\.\s+\S/,
+  /^\d+\.\s+[A-Z]/
 ];
 
 function detectFieldRoles(schema) {
@@ -358,7 +386,7 @@ function detectFieldRoles(schema) {
 function guessType(name) {
   const n = String(name);
   if (/date|due|when|deadline/i.test(n)) return 'date';
-  if (/time/i.test(n)) return 'datetime-local'; // 👈 Added this line
+  if (/time/i.test(n)) return 'datetime-local';
   if (/notes?|comment|detail|description/i.test(n)) return 'textarea';
   if (/phone|tel|mobile/i.test(n)) return 'text';
   if (/price|cost|amount|budgeted|actual|deposit|qty|quantity/i.test(n)) return 'number';
@@ -366,22 +394,14 @@ function guessType(name) {
   return 'text';
 }
 
-// Look up dropdown options for a column from the schema's validations.
-// Returns an array (possibly empty) of option strings.
 function optionsForColumn(schema, columnName) {
   if (!schema || !schema.validations || !columnName) return [];
-  // Exact match first
   if (schema.validations[columnName]) return schema.validations[columnName];
-  // Case-insensitive fallback (sheet headers are exact, but be safe)
   const lower = String(columnName).toLowerCase();
   const hit = Object.keys(schema.validations)
     .find(k => k.toLowerCase() === lower);
   return hit ? schema.validations[hit] : [];
 }
-
-// ============================================================
-// Section helpers — for hierarchical sheets
-// ============================================================
 
 const SKIP_AS_HEADER = /^(budgeted cost|actual cost|deposit made|deposit made\/money spent|outstanding balance|date last deposit was made|date next deposit is due|notes|total|sub-?total|grand total)\b/i;
 
@@ -394,21 +414,14 @@ function attachSections(rows, roles) {
     const name = raw == null ? '' : String(raw).trim();
     if (!name) return;
 
-    // Skip subtotal/total rows outright
     if (/^(sub-?total|total|grand total)\b/i.test(name)) return;
     if (SKIP_AS_HEADER.test(name)) return;
 
     const noCheckbox = !isChecked(r[roles.checkField]);
-
     const hasLetters = /[A-Za-z]/.test(name);
     const isAllCaps = hasLetters && name === name.toUpperCase();
     const matchesPattern = SECTION_PATTERNS.some(re => re.test(name));
 
-    // A row is a section header when:
-    //   - it has no checkbox, AND
-    //   - it either reads as ALL CAPS or matches one of the section patterns, AND
-    //   - it has no value in any of the money columns (so priced items
-    //     that happen to be ALL CAPS don't get promoted by mistake)
     const hasBudgetData = pick(r, 'budgeted', 'Budgeted', 'Budgeted Cost') !== '';
     const hasActualData = pick(r, 'actual', 'Actual', 'Actual Cost') !== '';
     const hasDepositData = pick(r, 'deposit', 'Deposit', 'Paid', 'Deposit Made') !== '';
@@ -472,7 +485,6 @@ function renderField(field, value, compact = false) {
   } else if (type === 'datetime-local') {
     input = `<input id="${id}" name="${name}" type="datetime-local" value="${escapeHtml(toISODateTime(value))}">`;
   } else if (type === 'number') {
-    // 👇 NEW FIX: Strip commas and symbols so type="number" works
     let numVal = value;
     if (typeof value === 'string') {
       numVal = value.replace(/[^0-9.-]+/g, '');
@@ -485,6 +497,7 @@ function renderField(field, value, compact = false) {
   const cls = compact ? 'field field-compact' : 'field';
   return `<div class="${cls}"><label for="${id}">${escapeHtml(label)}</label>${input}</div>`;
 }
+
 function readForm(root) {
   const data = {};
   $$('input, select, textarea', root).forEach(el => {
@@ -503,7 +516,6 @@ function renderInlineEditor(row, schema) {
     ? schema.fields
     : cols.map(c => ({ name: c, label: c, type: guessType(c) }));
 
-  // Force checkbox type for the check field; attach dropdown options.
   const fields = baseFields.map(f => {
     if (checkField && f.name === checkField) {
       return { ...f, type: 'checkbox' };
@@ -526,15 +538,207 @@ function renderInlineEditor(row, schema) {
 // Dispatcher
 // ============================================================
 async function render() {
-  // Reset any view-level click handler a previous view may have bound.
-  // Views that need one bind it themselves during renderView(); views
-  // that use their own container (like Guests via #g-list) leave this
-  // null, so their handlers aren't duplicated by a leftover.
   const view = $('#view');
   if (view) view.onclick = null;
-
   await renderView();
   injectSubtitle();
+}
+
+// ============================================================
+// VIEW: Check-in (new)
+// ============================================================
+
+async function renderCheckin() {
+  setStatus('Loading check-in…');
+  try {
+    const res = await apiGetRows('Guest List');
+    if (res.error) throw new Error(res.error);
+    const all = res.rows || [];
+
+    const guests = all.filter(r => {
+      const resp = String(r['Guest Response'] || '').trim();
+      return resp === 'Coming' || resp === 'Attended';
+    });
+
+    const groups = guests.filter(r => String(r['Group Name'] || '').trim() !== '');
+    const individuals = guests.filter(r => String(r['Group Name'] || '').trim() === '');
+
+    const individualsCheckedIn = individuals.filter(r =>
+      String(r['Check-in Status'] || '').trim() === 'Checked in'
+    ).length;
+
+    let groupCheckedIn = 0;
+    let groupTotal = 0;
+    groups.forEach(g => {
+      const total = Number(g['Number to expect'] || 0);
+      const remaining = Number(g['Check-ins Remaining'] || 0);
+      groupTotal += total;
+      groupCheckedIn += Math.max(0, total - remaining);
+    });
+
+    const totalCheckedIn = individualsCheckedIn + groupCheckedIn;
+    const totalExpected = individuals.length + groupTotal;
+
+    $('#view').innerHTML = `
+      <div class="checkin-header">
+        <div class="checkin-stats">
+          <span class="checkin-stat">
+            <strong>${totalCheckedIn}</strong> / ${totalExpected} checked in
+          </span>
+          <button class="btn-refresh-checkin" onclick="refreshCheckin()">↻ Refresh</button>
+        </div>
+        <input type="search"
+               id="checkin-search"
+               class="checkin-search"
+               placeholder="Search by name or group…"
+               oninput="filterCheckin(this.value)"
+               autocomplete="off">
+      </div>
+
+      <div class="checkin-section">
+        <h2>Individuals <small>(${individualsCheckedIn} / ${individuals.length})</small></h2>
+        <div class="checkin-list">
+          ${individuals.length === 0
+        ? '<p class="checkin-empty">No individuals marked Coming yet.</p>'
+        : individuals.map(renderCheckinRow).join('')}
+        </div>
+      </div>
+
+      <div class="checkin-section">
+        <h2>Groups <small>(${groupCheckedIn} / ${groupTotal})</small></h2>
+        <div class="checkin-list">
+          ${groups.length === 0
+        ? '<p class="checkin-empty">No group invites yet.</p>'
+        : groups.map(renderGroupRow).join('')}
+        </div>
+      </div>
+    `;
+
+    setStatus('Synced ' + new Date().toLocaleTimeString());
+  } catch (err) {
+    setStatus('Failed'); toast(err.message);
+  }
+}
+
+function renderCheckinRow(g) {
+  const checked = String(g['Check-in Status'] || '').trim() === 'Checked in';
+  const name = escapeHtml(g['Names'] || '(unnamed)');
+  const time = g['Check-in Time'] ? formatCheckinTime(g['Check-in Time']) : '';
+
+  return `
+    <div class="checkin-row ${checked ? 'checked' : ''}"
+         data-name="${escapeHtml(g['Names'] || '')}">
+      <span class="checkin-name">
+        ${name}
+        ${time ? `<small class="checkin-time">${time}</small>` : ''}
+      </span>
+      ${checked
+      ? `<span class="checkin-done">✓ Checked in</span>`
+      : `<button class="btn-checkin" onclick="checkInIndividual(${g._row})">✓ Check in</button>`
+    }
+    </div>
+  `;
+}
+
+function renderGroupRow(g) {
+  const total = Number(g['Number to expect'] || 0);
+  const remaining = Number(g['Check-ins Remaining'] || 0);
+  const checkedIn = Math.max(0, total - remaining);
+  const full = remaining <= 0;
+  const label = escapeHtml(g['Group Name'] || '(group)');
+
+  return `
+    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
+         data-name="${escapeHtml(g['Group Name'] || '')}">
+      <span class="checkin-name">
+        ${label}
+        <small>(${checkedIn} / ${total} checked in)</small>
+      </span>
+      <span class="checkin-actions">
+        ${full
+      ? `<span class="checkin-full">FULL</span>`
+      : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+1 Check in</button>`
+    }
+        ${checkedIn > 0
+      ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo last check-in">−1</button>`
+      : ''
+    }
+      </span>
+    </div>
+  `;
+}
+
+function formatCheckinTime(raw) {
+  try {
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return ''; }
+}
+
+async function checkInIndividual(row) {
+  try {
+    await apiWrite('update', 'Guest List', {
+      'Check-in Status': 'Checked in',
+      'Check-in Time': new Date().toISOString()
+    }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function checkInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const remaining = Number(g['Check-ins Remaining'] || 0);
+    if (remaining <= 0) {
+      toast('This group is full');
+      return;
+    }
+
+    await apiWrite('update', 'Guest List', {
+      'Check-ins Remaining': remaining - 1,
+      'Check-in Time': new Date().toISOString()
+    }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function undoCheckInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const remaining = Number(g['Check-ins Remaining'] || 0);
+    const total = Number(g['Number to expect'] || 0);
+    if (remaining >= total) return;
+
+    await apiWrite('update', 'Guest List', { 'Check-ins Remaining': remaining + 1 }, String(row), row);
+    refreshCheckin();
+  } catch (err) {
+    toast('Undo failed: ' + err.message);
+  }
+}
+
+function filterCheckin(query) {
+  const q = String(query || '').toLowerCase().trim();
+  document.querySelectorAll('.checkin-row').forEach(el => {
+    const name = (el.dataset.name || '').toLowerCase();
+    el.style.display = !q || name.includes(q) ? '' : 'none';
+  });
+}
+
+function refreshCheckin() {
+  if (state.data && state.data['Guest List']) delete state.data['Guest List'];
+  if (state.dataTime) delete state.dataTime['Guest List'];
+  render();
 }
 
 // ============================================================
@@ -543,13 +747,11 @@ async function render() {
 async function renderDayOfSchedule(schema) {
   setStatus('Loading schedule…');
   try {
-    // 1. Fetch the schedule rows
     const res = await apiGetRows(schema.sheet);
     if (res.error) throw new Error(res.error);
     const rows = res.rows || [];
     state.data[schema.sheet] = rows;
 
-    // 2. Fetch the meta dates (TM, Wedding, etc.)
     const ov = await apiGetOverview();
     const meta = ov.meta || {};
 
@@ -561,40 +763,32 @@ async function renderDayOfSchedule(schema) {
     const nameCol = roles.nameField || 'Activity';
     const timeCol = roles.dateField || 'Time';
 
-    // Helper to get the event label based on the date
     const getEventLabel = (dateObj) => {
       if (!dateObj) return '';
       const dStr = dateObj.toDateString();
-
       if (meta.tm_date && parseSheetDate(meta.tm_date)?.toDateString() === dStr) return 'Traditional Marriage';
       if (meta.wedding_date && parseSheetDate(meta.wedding_date)?.toDateString() === dStr) return 'Wedding & Reception';
       if (meta.friends_night_date && parseSheetDate(meta.friends_night_date)?.toDateString() === dStr) return 'Friends Night';
-
       return '';
     };
 
-    // 3. Group by Date
     const grouped = {};
     rows.forEach(r => {
       const rawTime = r[timeCol];
       const dateObj = parseSheetDate(rawTime);
-
       const dateKey = dateObj
         ? dateObj.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
         : 'Unscheduled';
-
       if (!grouped[dateKey]) grouped[dateKey] = [];
       grouped[dateKey].push(r);
     });
 
-    // 4. Sort the dates
     const sortedDates = Object.keys(grouped).sort((a, b) => {
       if (a === 'Unscheduled') return 1;
       if (b === 'Unscheduled') return -1;
       return parseSheetDate(grouped[a][0][timeCol]) - parseSheetDate(grouped[b][0][timeCol]);
     });
 
-    // 5. Sort tasks within each date
     sortedDates.forEach(date => {
       grouped[date].sort((a, b) => {
         const timeA = parseSheetDate(a[timeCol])?.getTime() || 0;
@@ -610,9 +804,12 @@ async function renderDayOfSchedule(schema) {
     $('#view').innerHTML = `
       <div class="toolbar">
         <h1>${escapeHtml(schema.label)}</h1>
-        <button class="btn btn-primary" id="dos-add">+ Add Item</button>
+        <div class="toolbar-actions">
+          <button class="btn" id="dos-broadcast">📧 Email Schedule</button>
+          <button class="btn btn-primary" id="dos-add">+ Add Item</button>
+        </div>
       </div>
-      
+
       ${renderProgress(pct, 'Day-Of Progress')}
       <div id="dos-add-strip"></div>
 
@@ -620,8 +817,6 @@ async function renderDayOfSchedule(schema) {
         sortedDates.map(date => {
           const dateObj = parseSheetDate(grouped[date][0][timeCol]);
           const eventLabel = getEventLabel(dateObj);
-
-          // Combine label and date (e.g., "Traditional Marriage — Thursday, December 14")
           const headerText = eventLabel ? `${eventLabel} — ${date}` : date;
 
           return `
@@ -634,7 +829,6 @@ async function renderDayOfSchedule(schema) {
               ${grouped[date].map(r => {
             const id = rowId(r, schema);
             const isDone = isChecked(r[doneCol]);
-            // Format time (e.g., "8:00 AM")
             const timeStr = fmtTime(r[timeCol]);
 
             return `<div class="ql-row ${isDone ? 'done' : ''}" data-id="${escapeHtml(String(id))}" data-row="${r._row}">
@@ -657,6 +851,13 @@ async function renderDayOfSchedule(schema) {
     bindRowInteractions(schema);
     $('#dos-add').onclick = () => showQuickAdd(schema, roles, $('#dos-add-strip'));
 
+    $('#dos-broadcast').onclick = async () => {
+      if (!confirm('Email the Day-Of Schedule to yourselves?')) return;
+      const res = await apiWrite('broadcastDayOf', 'Day-Of Timeline', null);
+      if (res.error) return toast('Error: ' + res.error);
+      toast('Schedule sent to email!');
+    };
+
     setStatus('Synced ' + new Date().toLocaleTimeString());
   } catch (err) {
     setStatus('Failed'); toast(err.message);
@@ -671,6 +872,7 @@ async function renderView() {
   if (state.route === '_team') return renderTeamPage();
   if (state.route === '_gifts') return renderGiftsCash();
   if (state.route === '_logistics') return renderLogistics();
+  if (state.route === '_checkin') return renderCheckin();
 
   const schema = currentSchema();
   if (!schema) { $('#view').innerHTML = '<h1>Not found</h1>'; return; }
@@ -710,7 +912,6 @@ async function renderOverview() {
     const planPct = stats.planning_total ? (stats.planning_done / stats.planning_total) * 100 : 0;
     const bridalPct = stats.bridal_total ? (stats.bridal_done / stats.bridal_total) * 100 : 0;
 
-    // Savings Stats
     const goal = stats.savings_goal || 30000000;
     const saved = stats.total_saved || 0;
     const remaining = Math.max(0, goal - saved);
@@ -720,8 +921,7 @@ async function renderOverview() {
 
     $('#view').innerHTML = `
       <h1>Overview</h1>
-      
-      <!-- HERO -->
+
       <div class="hero">
         <div class="hero-left">
           <div class="hero-couple">${escapeHtml(coupleName)}</div>
@@ -735,7 +935,10 @@ async function renderOverview() {
         </div>
       </div>
 
-      <!-- KEY DATES -->
+      <div style="margin-bottom: 24px;">
+        <a href="${CONFIG.apiUrl}?secret=${encodeURIComponent(CONFIG.secret)}&ics=true" target="_blank" class="btn btn-ghost" style="border: 1px solid var(--border);">📅 Add to Calendar</a>
+      </div>
+
       ${datesGroup.length ? `
         <details class="meta-accordion" open>
           <summary>Key Dates</summary>
@@ -745,10 +948,8 @@ async function renderOverview() {
         </details>
       ` : ''}
 
-      <!-- DASHBOARD GRID -->
       <div class="overview-grid">
-        
-        <!-- Progress Column -->
+
         <div>
           <h2>Progress</h2>
           ${renderStats([
@@ -763,39 +964,77 @@ async function renderOverview() {
           </div>
         </div>
 
-        <!-- Finance Column -->
         <div>
-          <h2>Finances</h2>
-          <div class="stats" style="grid-template-columns: 1fr 1fr;">
-            
-            <!-- Editable Savings Card -->
-            <div class="stat editable-stat" data-key="savings" data-label="Total Saved" title="Click to edit base savings">
-              <div class="stat-label">Total Saved</div>
-              <div class="stat-value">${money(saved)}</div>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+            <h2 style="margin: 0;">Finances</h2>
+            <div class="chips" style="margin: 0;">
+              <button class="chip ${(state.filter._finance_currency || 'NGN') === 'NGN' ? 'on' : ''}" data-currency="NGN">🇳🇬 Naira</button>
+              <button class="chip ${state.filter._finance_currency === 'USD' ? 'on' : ''}" data-currency="USD">🇺🇸 USD</button>
             </div>
-
-            <!-- Editable Goal Card -->
-            <div class="stat editable-stat" data-key="savings_goal" data-label="Target Goal" title="Click to edit goal">
-              <div class="stat-label">Target Goal</div>
-              <div class="stat-value">${money(goal)}</div>
-            </div>
-
-            <div class="stat">
-              <div class="stat-label">Remaining</div>
-              <div class="stat-value">${money(remaining)}</div>
-            </div>
-            <div class="stat">
-              <div class="stat-label">Target / Month</div>
-              <div class="stat-value">${money(monthlyTarget)}</div>
-              <div class="stat-hint">${monthsLeft} months left</div>
-            </div>
-
           </div>
-          
-          <div style="margin-top: 24px;">
-            ${renderProgress(pct, 'Savings Progress')}
-            ${renderProgress(budgetUsedPct, 'Budget Used (Actual vs Budgeted)')}
-          </div>
+
+          ${(() => {
+        const currency = state.filter._finance_currency || 'NGN';
+        if (currency === 'USD') {
+          const uSaved = stats.usd_savings || 0;
+          const uGoal = stats.usd_savings_goal || 12500;
+          const uRemaining = stats.usd_remaining || 0;
+          const uPct = uGoal ? (uSaved / uGoal) * 100 : 0;
+
+          return `
+                <div class="stats" style="grid-template-columns: 1fr 1fr;">
+                  <div class="stat editable-stat" data-key="usd_savings" data-label="USD Saved" title="Click to edit USD savings">
+                    <div class="stat-label">Total Saved</div>
+                    <div class="stat-value">${usd(uSaved)}</div>
+                  </div>
+                  <div class="stat editable-stat" data-key="usd_savings_goal" data-label="USD Goal" title="Click to edit USD goal">
+                    <div class="stat-label">Target Goal</div>
+                    <div class="stat-value">${usd(uGoal)}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="stat-label">Remaining</div>
+                    <div class="stat-value">${usd(uRemaining)}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="stat-label">Exchange Note</div>
+                    <div class="stat-value" style="font-size: 14px; color: var(--muted); margin-top: 4px;">
+                      Tracked separately
+                    </div>
+                  </div>
+                </div>
+                <div style="margin-top: 24px;">
+                  ${renderProgress(uPct, 'USD Savings Progress')}
+                  ${renderProgress(budgetUsedPct, 'Budget Used (Actual vs Budgeted)')}
+                </div>
+              `;
+        } else {
+          return `
+                <div class="stats" style="grid-template-columns: 1fr 1fr;">
+                  <div class="stat editable-stat" data-key="savings" data-label="Total Saved" title="Click to edit base savings">
+                    <div class="stat-label">Total Saved</div>
+                    <div class="stat-value">${money(saved)}</div>
+                  </div>
+                  <div class="stat editable-stat" data-key="savings_goal" data-label="Target Goal" title="Click to edit goal">
+                    <div class="stat-label">Target Goal</div>
+                    <div class="stat-value">${money(goal)}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="stat-label">Remaining</div>
+                    <div class="stat-value">${money(remaining)}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="stat-label">Target / Month</div>
+                    <div class="stat-value">${money(monthlyTarget)}</div>
+                    <div class="stat-hint">${monthsLeft} months left</div>
+                  </div>
+                </div>
+                <div style="margin-top: 24px;">
+                  ${renderProgress(pct, 'NGN Savings Progress')}
+                  ${renderProgress(budgetUsedPct, 'Budget Used (Actual vs Budgeted)')}
+                </div>
+              `;
+        }
+      })()}
         </div>
       </div>
 
@@ -804,7 +1043,7 @@ async function renderOverview() {
         ${Object.entries(metaGrouped)
         .filter(([g]) => !['Dates', 'Couple', 'Team', 'Budget'].includes(g))
         .map(([g, items]) => {
-          const hiddenKeys = ['contact_email', 'savings', 'cash_at_hand'];
+          const hiddenKeys = ['contact_email', 'savings', 'cash_at_hand', 'usd_savings', 'usd_savings_goal'];
           const visibleItems = items.filter(it => !hiddenKeys.includes(it.key));
           if (visibleItems.length === 0) return '';
 
@@ -857,12 +1096,11 @@ function bindOverviewMeta(meta) {
   const view = $('#view'); if (!view) return;
 
   view.onclick = async (e) => {
-    // 1. Intercept clicks on editable stat cards
     const editableStat = e.target.closest('.editable-stat');
     if (editableStat && !editableStat.classList.contains('editing')) {
       const key = editableStat.dataset.key;
       const label = editableStat.dataset.label;
-      const currentValue = key === 'savings' ? (meta.savings || '') : (meta.savings_goal || '');
+      const currentValue = meta[key] || '';
 
       editableStat.classList.add('editing');
       editableStat.innerHTML = `
@@ -879,7 +1117,6 @@ function bindOverviewMeta(meta) {
       return;
     }
 
-    // 2. Handle Save/Cancel for the stat cards
     const saveStatBtn = e.target.closest('[data-action="save-stat"]');
     if (saveStatBtn) {
       const stat = saveStatBtn.closest('.editable-stat');
@@ -895,10 +1132,9 @@ function bindOverviewMeta(meta) {
 
     const cancelStatBtn = e.target.closest('[data-action="cancel-stat"]');
     if (cancelStatBtn) {
-      return renderOverview(); // Re-render resets the card state
+      return renderOverview();
     }
 
-    // 3. Existing Meta Row logic for the tables
     const openTrigger = e.target.closest('[data-action="expand"]');
     if (openTrigger) {
       const metaRow = openTrigger.closest('.meta-row'); if (!metaRow) return;
@@ -921,6 +1157,13 @@ function bindOverviewMeta(meta) {
     }
   };
 
+  $$('.chip[data-currency]').forEach(chip => {
+    chip.onclick = () => {
+      state.filter._finance_currency = chip.dataset.currency;
+      renderOverview();
+    };
+  });
+
   const input = view.querySelector('[data-meta-input]');
   if (input) {
     input.focus();
@@ -931,7 +1174,6 @@ function bindOverviewMeta(meta) {
     };
   }
 }
-
 
 // ============================================================
 // VIEW: Team
@@ -1042,7 +1284,7 @@ async function renderTeamPage() {
           const wa = waLink(display);
           const hasPhone = !!display;
           return `<div class="contact-card team-card ${hasPhone ? '' : 'no-phone'}"
-                           data-row="${t._row}" data-role="${escapeHtml(t.role)}">
+                               data-row="${t._row}" data-role="${escapeHtml(t.role)}">
                 <div class="contact-role">${escapeHtml(t.role)}</div>
                 ${t.contact ? `<div class="contact-name">${escapeHtml(t.contact)}</div>` : ''}
                 ${hasPhone ? `<div class="contact-phone">${escapeHtml(display)}</div>` : ''}
@@ -1069,13 +1311,8 @@ async function renderTeamPage() {
       renderTeamPage();
     }, 200);
 
-    // "+ Add" — .onclick overwrites any prior handler, so repeated
-    // renders don't stack.
     $('#team-add').onclick = () => openTeamEditor(null);
 
-    // "✎ Edit" — delegate on #view. Using .onclick (not addEventListener)
-    // is essential: addEventListener would stack a new handler on every
-    // render, eventually opening N modals for a single click.
     $('#view').onclick = (e) => {
       const editBtn = e.target.closest('.team-edit');
       if (!editBtn) return;
@@ -1106,7 +1343,6 @@ async function renderToday() {
     const guests = guestRes.rows || [];
     const budget = budgetRes.rows || [];
 
-    // Planning Schedule: detect done/name/date
     const pSchema = state.schema.find(s => s.sheet === 'Planning Schedule') || {};
     if (plan.length > 0 && !pSchema.columns) pSchema.columns = Object.keys(plan[0]).filter(k => k !== '_row');
     const pRoles = detectFieldRoles(pSchema);
@@ -1120,11 +1356,9 @@ async function renderToday() {
     const dueWeek = open.filter(r => { const d = daysUntil(r[dateField]); return d != null && d > 0 && d <= 7; });
     const dueSoon = [...dueToday, ...dueWeek];
 
-    // Guests pending response
     const respField = 'Guest Response';
     const pending = guests.filter(r => !r[respField] || r[respField] === 'Pending');
 
-    // Deposits due in next 14 days
     const depositsDue = budget.filter(r => {
       const d = daysUntil(r.date_next_deposit);
       return d != null && d >= 0 && d <= 14;
@@ -1192,7 +1426,6 @@ async function renderToday() {
       </div>
     `;
 
-    // Tap a task row → jump to Timeline
     $$('[data-task-row]').forEach(el => {
       el.onclick = () => { location.hash = '#/' + encodeURIComponent('Planning Schedule'); };
     });
@@ -1304,19 +1537,12 @@ async function renderTimeline(schema) {
 
     bindTimelineEvents(schema, { doneCol, dateCol, phaseCol, hasDates });
 
-    // "Next up" hero cards — tap to expand the matching row further down
-    // the page. Each card carries data-id (rowId) and data-row (physical
-    // sheet row) rendered by renderNextUpCard().
     $$('.nextup-card').forEach(card => {
       card.onclick = async () => {
         const id = card.dataset.id;
         if (!id) return;
         state.expanded = schema.sheet + ':' + id;
-
-        // Await render() so the DOM has been updated by the time we
-        // query for the newly expanded row below.
         await render();
-
         const expanded = document.querySelector('.ql-row.expanded');
         if (expanded && expanded.scrollIntoView) {
           expanded.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1432,13 +1658,20 @@ function bindTimelineEvents(schema, roles) {
   const search = $('#tl-search');
   if (search) search.oninput = debounce(() => { state.search[schema.sheet] = search.value; render(); }, 200);
   const addBtn = $('#tl-add');
-  if (addBtn) addBtn.onclick = () => showQuickAdd(schema, detectFieldRoles(schema), $('#tl-add-strip'));
+  if (addBtn) addBtn.onclick = () => {
+    const originalQuickAdd = schema.quickAdd;
+    if (!schema.quickAdd.includes('Person Responsible')) {
+      schema.quickAdd = [...(schema.quickAdd || []), 'Person Responsible'];
+    }
+    showQuickAdd(schema, detectFieldRoles(schema), $('#tl-add-strip'));
+    schema.quickAdd = originalQuickAdd;
+  };
 
   bindRowInteractions(schema);
 }
 
 // ============================================================
-// Shared row interaction binder (used by many views)
+// Shared row interaction binder
 // ============================================================
 
 function bindRowInteractions(schema, onExtraClick) {
@@ -1492,14 +1725,9 @@ async function saveInline(schema, id, rowEl) {
   const editor = rowEl.querySelector('.ql-editor'); if (!editor) return;
   const data = readForm(editor);
 
-  // Look up the row as it was rendered, from the cache the view loaded.
   const original = (state.data[schema.sheet] || [])
     .find(r => String(rowId(r, schema)) === String(id));
 
-  // Normalise for comparison so we don't flag false positives:
-  //   - null / undefined / '' all collapse to ''
-  //   - "2027-12-12T00:00:00.000Z" and "2027-12-12" compare equal
-  //   - numbers compare as their string forms
   const norm = v => {
     if (v == null) return '';
     const s = String(v).trim();
@@ -1509,9 +1737,6 @@ async function saveInline(schema, id, rowEl) {
     return s;
   };
 
-  // Build a payload containing only fields whose value actually differs
-  // from the row's original value. Untouched fields — including
-  // formula-driven date cells — are omitted entirely.
   const changed = {};
   Object.entries(data).forEach(([k, v]) => {
     const orig = original ? original[k] : undefined;
@@ -1667,15 +1892,12 @@ function renderQuickRow(row, schema, roles) {
 }
 
 // ============================================================
-// VIEW: Budget  (also used for Bridal List)
+// VIEW: Budget
 // ============================================================
 
 async function renderBudget(schema) {
   setStatus('Loading budget…');
   try {
-    // Ensure the overview payload is available so we can read
-    // stats.budget_available for the Available card below. Cached for
-    // 5 minutes, so this is a no-op on repeat visits.
     if (!state.data.__overview) await apiGetOverview();
 
     const res = await apiGetRows(schema.sheet);
@@ -1735,13 +1957,13 @@ async function renderBudget(schema) {
           : null;
         const hint = available == null
           ? 'Budget!B19 minus deposits'
-          : (available < 0 ? 'over budget' : 'cash on hand');
+          : (available < 0 ? 'over budget' : 'left to spend');
         return renderStats([
           { label: 'Budgeted', value: money(totalBudgeted) },
           { label: 'Actual cost', value: money(totalActual) },
-          { label: 'Paid', value: money(totalPaid) },
+          { label: 'Deposits Paid', value: money(totalPaid) },
           { label: 'Outstanding', value: money(outstanding) },
-          { label: 'Available', value: available == null ? '—' : money(available), hint }
+          { label: 'Available', value: available == null ? '—' : money(available), hint: hint }
         ]);
       })()}
       ${renderProgress(totalActual ? (totalPaid / totalActual) * 100 : 0, 'Paid so far')}
@@ -1773,7 +1995,6 @@ async function renderBudget(schema) {
       }).join('')}
       </div>`;
 
-    // Resolve real column names once — reused by the quick-add form below.
     const cols = schema.columns || [];
     const findCol = (...cands) => {
       for (const c of cands) {
@@ -1792,8 +2013,8 @@ async function renderBudget(schema) {
       if (strip.firstChild) { strip.innerHTML = ''; return; }
 
       const availableSections = Object.keys(bySection).filter(s => s !== 'Other');
-
       let sectionField = null;
+
       if (sectionColName) {
         sectionField = { name: sectionColName, label: 'Section', options: availableSections };
       } else if (availableSections.length > 0) {
@@ -1886,10 +2107,6 @@ function renderBudgetItem(row, allRows, schema) {
 
 function renderBudgetEditor(row, schema) {
   const cols = schema.columns || [];
-
-  // Case-insensitive lookup across the schema's real column names,
-  // so this works for both budget_flat (lowercase) and Bridal List
-  // (Title Case). Returns '' if none of the candidates exist.
   const find = (...cands) => {
     for (const c of cands) {
       const hit = cols.find(x => String(x).toLowerCase() === c.toLowerCase());
@@ -1904,7 +2121,7 @@ function renderBudgetEditor(row, schema) {
     { name: find('budgeted', 'budgeted cost'), label: 'Budgeted', type: 'number' },
     { name: find('actual', 'actual cost'), label: 'Actual', type: 'number' },
     { name: find('deposit', 'deposit made', 'paid'), label: 'Paid', type: 'number' }
-  ].filter(f => f.name);   // drop any column that doesn't exist on this sheet
+  ].filter(f => f.name);
 
   return `<div class="ql-editor" data-row="${row._row}">
     ${fields.map(f => renderField(f, row[f.name] ?? '')).join('')}
@@ -1975,7 +2192,7 @@ async function renderGuests(schema) {
       : [];
 
     const activeCat = state.filter[schema.sheet] || 'All';
-    const respFilters = ['All', 'Coming', 'Pending', 'Not Coming'];
+    const respFilters = ['All', 'Coming', 'Attended', 'Did Not Attend', 'Pending', 'Not Coming'];
     const activeResp = state.filter[schema.sheet + '_resp'] || 'All';
     const q = (state.search[schema.sheet] || '').toLowerCase();
 
@@ -1993,7 +2210,10 @@ async function renderGuests(schema) {
     $('#view').innerHTML = `
       <div class="toolbar">
         <h1>${escapeHtml(schema.label)}</h1>
-        <button class="btn btn-primary" id="g-add">+ Add guest</button>
+        <div class="toolbar-actions">
+          <button class="btn" onclick="window.print()">🖨️ Print</button>
+          <button class="btn btn-primary" id="g-add">+ Add guest</button>
+        </div>
       </div>
       ${renderStats([
       { label: 'Expected', value: total },
@@ -2087,6 +2307,7 @@ async function renderGuests(schema) {
     setStatus('Synced ' + new Date().toLocaleTimeString());
   } catch (err) { setStatus('Failed'); toast(err.message); }
 }
+
 function renderGuestRow(row, schema, { nameCol, catCol, respCol }) {
   const id = rowId(row, schema);
   const key = schema.sheet + ':' + id;
@@ -2094,12 +2315,12 @@ function renderGuestRow(row, schema, { nameCol, catCol, respCol }) {
   const name = row[nameCol] || '—';
   const response = respCol ? row[respCol] : '';
   const category = catCol ? row[catCol] : '';
-  const responseClass = response === 'Coming' ? 'pill-green' : response === 'Not Coming' ? 'pill-red' : '';
+  const responseClass = response === 'Coming' || response === 'Attended' ? 'pill-green' : response === 'Not Coming' || response === 'Did Not Attend' ? 'pill-red' : '';
   const showCategory = catCol && (state.filter[schema.sheet] || 'All') === 'All';
   const unreviewed = category === 'RSVP (auto-added)';
   return `<div class="ql-row guest-row
-    ${response === 'Coming' ? 'guest-coming' : ''}
-    ${response === 'Not Coming' ? 'guest-not-coming' : ''}
+    ${response === 'Coming' || response === 'Attended' ? 'guest-coming' : ''}
+    ${response === 'Not Coming' || response === 'Did Not Attend' ? 'guest-not-coming' : ''}
     ${unreviewed ? 'unreviewed' : ''}
     ${expanded ? 'expanded' : ''}"
     data-id="${escapeHtml(String(id))}" data-row="${row._row}">
@@ -2112,9 +2333,9 @@ function renderGuestRow(row, schema, { nameCol, catCol, respCol }) {
         </div>
       </div>
       ${respCol ? `<div class="guest-actions">
-        <button type="button" class="guest-btn yes ${response === 'Coming' ? 'active' : ''}"
+        <button type="button" class="guest-btn yes ${response === 'Coming' || response === 'Attended' ? 'active' : ''}"
                 data-rsvp="Coming" title="Coming">✓</button>
-        <button type="button" class="guest-btn no ${response === 'Not Coming' ? 'active' : ''}"
+        <button type="button" class="guest-btn no ${response === 'Not Coming' || response === 'Did Not Attend' ? 'active' : ''}"
                 data-rsvp="Not Coming" title="Not coming">✕</button>
       </div>` : ''}
       <button type="button" class="ql-more" data-action="expand">⋯</button>
@@ -2130,88 +2351,6 @@ function renderGuestRow(row, schema, { nameCol, catCol, respCol }) {
 }
 
 // ============================================================
-// VIEW: Gifts / Cash
-// ============================================================
-
-async function renderGifts(schema) {
-  setStatus('Loading…');
-  try {
-    const res = await apiGetRows(schema.sheet);
-    if (res.error) throw new Error(res.error);
-    const rows = res.rows || [];
-    state.data[schema.sheet] = rows;
-
-    if (rows.length > 0 && !schema.columns) schema.columns = Object.keys(rows[0]).filter(k => k !== '_row');
-    const cols = schema.columns || [];
-    const roles = detectFieldRoles(schema);
-    Object.assign(schema, roles);
-
-    const nameCol = cols.find(c => /name/i.test(c)) || cols[0];
-    const amountCol = cols.find(c => /amount|value|contribution/i.test(c)) || '';
-    const thankCol = roles.checkField || '';
-    const dateCol = cols.find(c => /date/i.test(c)) || '';
-
-    const total = rows.length;
-    const thanked = thankCol ? rows.filter(r => isChecked(r[thankCol])).length : 0;
-    const sumAmount = amountCol ? rows.reduce((s, r) => s + (Number(r[amountCol]) || 0), 0) : 0;
-
-    const stats = [{ label: 'Total', value: total }];
-    if (amountCol) stats.push({ label: 'Sum', value: money(sumAmount) });
-    if (thankCol) stats.push({ label: 'Acknowledged', value: thanked });
-
-    const q = (state.search[schema.sheet] || '').toLowerCase();
-    const filtered = q ? rows.filter(r => cols.some(c => String(r[c] ?? '').toLowerCase().includes(q))) : rows;
-
-    $('#view').innerHTML = `
-      <div class="toolbar">
-        <h1>${escapeHtml(schema.label)}</h1>
-        <button class="btn btn-primary" id="gf-add">+ Add</button>
-      </div>
-      ${renderStats(stats)}
-      ${thankCol && total ? renderProgress((thanked / total) * 100, 'Acknowledged') : ''}
-      <div class="ql-controls">
-        <input type="search" id="gf-search" placeholder="Search…" value="${escapeHtml(state.search[schema.sheet] || '')}">
-      </div>
-      <div id="gf-add-strip"></div>
-      <div class="ql-list" id="gf-list">
-        ${filtered.length === 0 ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing yet'}</div>`
-        : filtered.map(r => renderGiftRow(r, schema, { nameCol, amountCol, thankCol, dateCol })).join('')}
-      </div>`;
-
-    const search = $('#gf-search');
-    if (search) search.oninput = debounce(() => { state.search[schema.sheet] = search.value; renderGifts(schema); }, 200);
-    $('#gf-add').onclick = () => showQuickAdd(schema, roles, $('#gf-add-strip'));
-    bindRowInteractions(schema);
-
-    setStatus('Synced ' + new Date().toLocaleTimeString());
-  } catch (err) { setStatus('Failed'); toast(err.message); }
-}
-
-function renderGiftRow(row, schema, { nameCol, amountCol, thankCol, dateCol }) {
-  const id = rowId(row, schema);
-  const key = schema.sheet + ':' + id;
-  const expanded = state.expanded === key;
-  const checked = thankCol ? isChecked(row[thankCol]) : false;
-  const name = row[nameCol] || '—';
-  const amount = amountCol ? row[amountCol] : '';
-  const date = dateCol ? row[dateCol] : '';
-  return `<div class="ql-row ${checked ? 'done' : ''} ${expanded ? 'expanded' : ''}" data-id="${escapeHtml(String(id))}" data-row="${row._row}">
-    <div class="ql-row-main">
-      ${thankCol ? `<button type="button" class="ql-check ${checked ? 'on' : ''}" data-action="toggle">${checked ? '✓' : ''}</button>` : ''}
-      <div class="ql-row-info" data-action="expand">
-        <div class="ql-row-name">${escapeHtml(name)}</div>
-        <div class="ql-row-meta">
-          ${amount ? `<span class="pill">${escapeHtml(String(amount))}</span>` : ''}
-          ${date ? `<span class="ql-row-date">${escapeHtml(fmtDateShort(date))}</span>` : ''}
-        </div>
-      </div>
-      <button type="button" class="ql-more" data-action="expand">⋯</button>
-    </div>
-    ${expanded ? renderInlineEditor(row, schema) : ''}
-  </div>`;
-}
-
-// ============================================================
 // VIEW: Gifts & Cash (merged)
 // ============================================================
 
@@ -2223,7 +2362,6 @@ async function renderGiftsCash() {
       apiGetRows('Cash Contributions')
     ]);
 
-    // 1. Filter out ghost rows (blank names) and tag them
     const gifts = (gRes.rows || [])
       .filter(r => String(r['Name of Person'] || '').trim() !== '')
       .map(r => ({ ...r, _kind: 'gift' }));
@@ -2235,7 +2373,6 @@ async function renderGiftsCash() {
     const giftSchema = state.schema.find(s => s.sheet === 'Gifts Received');
     const cashSchema = state.schema.find(s => s.sheet === 'Cash Contributions');
 
-    // 2. Teach the app the columns so the inline editor works
     if (giftSchema && !giftSchema.columns && gifts.length > 0) {
       giftSchema.columns = Object.keys(gifts[0]).filter(k => k !== '_row' && k !== '_kind');
     }
@@ -2259,62 +2396,96 @@ async function renderGiftsCash() {
       );
     }
 
-    // 3. Robust sum parser for Naira
-    const num = v => {
-      if (v == null || v === '') return 0;
-      if (typeof v === 'number') return v;
-      const cleaned = String(v).replace(/[^0-9.-]+/g, '');
-      return Number(cleaned) || 0;
-    };
+    const currencyTotals = {};
+    cash.forEach(r => {
+      const curr = (r['Currency'] || 'NGN').toUpperCase();
+      const original = Number(String(r['Original Amount'] || 0).replace(/[^0-9.-]+/g, ''));
+      const converted = Number(String(r['Converted Naira'] || 0).replace(/[^0-9.-]+/g, ''));
+      const amount = Number(String(r['Amount'] || 0).replace(/[^0-9.-]+/g, ''));
 
-    const cashSum = cash.reduce((s, r) => s + num(r['Amount']), 0);
+      if (curr === 'NGN' || curr === '') {
+        if (!currencyTotals['NGN']) currencyTotals['NGN'] = 0;
+        currencyTotals['NGN'] += amount;
+      } else {
+        if (!currencyTotals[curr]) currencyTotals[curr] = 0;
+        currencyTotals[curr] += original;
+        if (converted > 0) {
+          if (!currencyTotals['NGN']) currencyTotals['NGN'] = 0;
+          currencyTotals['NGN'] += converted;
+        }
+      }
+    });
+
     const allRows = [...gifts, ...cash];
     const pending = allRows.filter(r => !isChecked(r['Said Thank You']));
     const thanked = allRows.filter(r => isChecked(r['Said Thank You']));
-
-    // Split for grouped rendering
     const pendingRows = rows.filter(r => !isChecked(r['Said Thank You']));
     const thankedRows = rows.filter(r => isChecked(r['Said Thank You']));
+
+    const currencySymbols = { 'NGN': '₦', 'USD': '$', 'GBP': '£', 'EUR': '€' };
+    const currencyBadges = Object.keys(currencyTotals)
+      .filter(curr => currencyTotals[curr] > 0)
+      .map(curr => {
+        const symbol = currencySymbols[curr] || curr + ' ';
+        const formatted = curr === 'NGN'
+          ? money(currencyTotals[curr])
+          : symbol + currencyTotals[curr].toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        return `<span style="
+          display: inline-block;
+          background: var(--success-soft);
+          color: var(--success-text);
+          padding: 6px 14px;
+          border-radius: 999px;
+          font-weight: 600;
+          font-size: 14px;
+          margin-right: 6px;
+          margin-bottom: 4px;
+          border: 1px solid transparent;
+        ">${formatted}</span>`;
+      }).join('');
 
     $('#view').innerHTML = `
       <div class="toolbar">
         <h1>Gifts &amp; Cash</h1>
         <button class="btn btn-primary" id="gc-add">+ Add</button>
       </div>
-      
-      ${cashSum > 0 ? `
-        <div style="background:var(--success-soft); border-left:3px solid var(--success);
-                    padding:12px 16px; border-radius:var(--radius);
-                    margin-bottom:16px; font-size:14px;">
-          <strong>Total cash received:</strong>
-          <span style="font-size:20px; font-weight:700; color:var(--success-text);">
-            ${money(cashSum)}
-          </span>
-          <span class="muted" style="margin-left:8px;">
-            across ${cash.length} contribution${cash.length === 1 ? '' : 's'}
-          </span>
+
+      ${currencyBadges ? `
+        <div style="
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 6px;
+          margin-bottom: 20px;
+          padding: 12px 16px;
+          background: var(--surface);
+          border: 1px solid var(--border);
+          border-radius: var(--radius);
+        ">
+          <span style="font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; margin-right: 8px;">Total Received:</span>
+          ${currencyBadges}
         </div>
       ` : ''}
-      
+
       ${renderStats([
       { label: 'Gifts', value: gifts.length },
       { label: 'Cash gifts', value: cash.length },
       { label: 'To thank', value: pending.length, hint: pending.length ? 'needs action' : 'all caught up' },
       { label: 'Thanked', value: `${thanked.length} / ${allRows.length}` }
     ])}
-      
+
       ${allRows.length ? renderProgress((thanked.length / allRows.length) * 100, 'Acknowledged') : ''}
-      
+
       <div class="ql-controls">
         <input type="search" id="gc-search" placeholder="Search names, gifts, amounts…" value="${escapeHtml(state.search._gifts_cash || '')}">
       </div>
-      
+
       <div class="chips">
         ${['All', 'Gifts', 'Cash'].map(k =>
       `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${k}">${k}</button>`
     ).join('')}
       </div>
-      
+
       <div class="chips">
         ${[
         { key: 'All', label: `All (${allRows.length})` },
@@ -2325,9 +2496,9 @@ async function renderGiftsCash() {
                     data-thanks="${c.key}">${escapeHtml(c.label)}</button>`
       ).join('')}
       </div>
-      
+
       <div id="gc-add-strip"></div>
-      
+
       <div class="ql-list" id="gc-list">
         ${rows.length === 0
         ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing yet'}</div>`
@@ -2368,9 +2539,7 @@ async function renderGiftsCash() {
 
       const action = e.target.closest('[data-action]')?.dataset.action;
 
-      if (action === 'toggle') {
-        return toggleCheck(schema, detectFieldRoles(schema), id, rowEl);
-      }
+      if (action === 'toggle') return toggleCheck(schema, detectFieldRoles(schema), id, rowEl);
       if (action === 'expand') return toggleExpand(schema, id);
       if (action === 'cancel') { state.expanded = null; return renderGiftsCash(); }
       if (action === 'save') return saveInline(schema, id, rowEl);
@@ -2427,7 +2596,28 @@ function renderGiftsCashRow(row, schema) {
   const checked = isChecked(row['Said Thank You']);
   const name = row['Name of Person'] || '—';
   const isGift = row._kind === 'gift';
-  const amount = isGift ? row['Gift'] : row['Amount'];
+
+  const amount = row['Amount'];
+  const currency = row['Currency'] || 'NGN';
+  const original = row['Original Amount'];
+  const converted = row['Converted Naira'];
+
+  let amountDisplay = '';
+  if (!isGift) {
+    if (currency !== 'NGN' && currency !== '') {
+      amountDisplay = `<span class="pill pill-green">${currency} ${Number(original || 0).toLocaleString()}</span>`;
+      if (converted && converted !== '') {
+        amountDisplay += `<span class="pill">≈ ${money(converted)}</span>`;
+      } else {
+        amountDisplay += `<span class="pill pill-amber">Pending Exchange</span>`;
+      }
+    } else if (amount) {
+      amountDisplay = `<span class="pill">${money(amount)}</span>`;
+    }
+  } else if (isGift && row['Gift']) {
+    amountDisplay = `<span class="pill">${escapeHtml(String(row['Gift']))}</span>`;
+  }
+
   const date = isGift ? row['Date we got gift'] : row['Date'];
   const badge = isGift
     ? '<span class="pill">🎁 Gift</span>'
@@ -2443,7 +2633,7 @@ function renderGiftsCashRow(row, schema) {
         <div class="ql-row-name">${escapeHtml(name)}</div>
         <div class="ql-row-meta">
           ${badge}
-          ${amount ? `<span class="pill">${escapeHtml(isGift ? String(amount) : money(amount))}</span>` : ''}
+          ${amountDisplay}
           ${date ? `<span class="ql-row-date">${escapeHtml(fmtDateShort(date))}</span>` : ''}
         </div>
       </div>
@@ -2476,7 +2666,16 @@ function showGiftsCashAdd() {
         <input id="gc-gift" placeholder="What they gave">
       </div>
       <div class="field field-compact" id="gc-cash-field" style="display:none">
-        <label>Amount (₦)</label>
+        <label>Currency</label>
+        <select id="gc-currency">
+          <option value="NGN">NGN (₦)</option>
+          <option value="USD">USD ($)</option>
+          <option value="GBP">GBP (£)</option>
+          <option value="EUR">EUR (€)</option>
+        </select>
+      </div>
+      <div class="field field-compact" id="gc-amount-field" style="display:none">
+        <label>Amount</label>
         <input id="gc-amount" type="number" placeholder="0">
       </div>
       <div class="ql-quick-actions">
@@ -2490,10 +2689,14 @@ function showGiftsCashAdd() {
   const typeSel = $('#gc-type');
   const giftField = $('#gc-gift-field');
   const cashField = $('#gc-cash-field');
+  const amountField = $('#gc-amount-field');
+  const currencySel = $('#gc-currency');
 
   typeSel.onchange = () => {
-    giftField.style.display = typeSel.value === 'gift' ? '' : 'none';
-    cashField.style.display = typeSel.value === 'cash' ? '' : 'none';
+    const isGift = typeSel.value === 'gift';
+    giftField.style.display = isGift ? '' : 'none';
+    cashField.style.display = isGift ? 'none' : '';
+    amountField.style.display = isGift ? 'none' : '';
   };
 
   form.onclick = async (e) => {
@@ -2506,9 +2709,20 @@ function showGiftsCashAdd() {
 
     const type = typeSel.value;
     const sheetName = type === 'gift' ? 'Gifts Received' : 'Cash Contributions';
-    const data = type === 'gift'
-      ? { 'Name of Person': name, 'Gift': $('#gc-gift').value.trim() }
-      : { 'Name of Person': name, 'Amount': $('#gc-amount').value };
+    const data = { 'Name of Person': name };
+
+    if (type === 'gift') {
+      data['Gift'] = $('#gc-gift').value.trim();
+    } else {
+      const currency = currencySel.value;
+      const amount = $('#gc-amount').value;
+      data['Currency'] = currency;
+      if (currency === 'NGN') {
+        data['Amount'] = amount;
+      } else {
+        data['Original Amount'] = amount;
+      }
+    }
 
     const res = await apiWrite('create', sheetName, data);
     if (res.error) return toast('Add failed: ' + res.error);
@@ -2519,7 +2733,7 @@ function showGiftsCashAdd() {
 }
 
 // ============================================================
-// VIEW: Logistics (Venue + New Home + Rentals merged)
+// VIEW: Logistics
 // ============================================================
 
 async function renderLogistics() {
@@ -2531,7 +2745,6 @@ async function renderLogistics() {
       apiGetRows('Rentals Tracker')
     ]);
 
-    // 1. Filter out blank/ghost rows and tag them with their destination
     const venue = (vRes.rows || [])
       .filter(r => String(r['Item'] || '').trim() !== '')
       .map(r => ({ ...r, _destination: 'venue' }));
@@ -2548,7 +2761,6 @@ async function renderLogistics() {
     const hSchema = state.schema.find(s => s.sheet === 'Things to take back to new home');
     const rSchema = state.schema.find(s => s.sheet === 'Rentals Tracker');
 
-    // 2. Teach the app the columns so the inline editor works
     if (vSchema && !vSchema.columns && venue.length > 0) vSchema.columns = Object.keys(venue[0]).filter(k => k !== '_row' && k !== '_destination');
     if (hSchema && !hSchema.columns && home.length > 0) hSchema.columns = Object.keys(home[0]).filter(k => k !== '_row' && k !== '_destination');
     if (rSchema && !rSchema.columns && rentals.length > 0) rSchema.columns = Object.keys(rentals[0]).filter(k => k !== '_row' && k !== '_destination');
@@ -2556,7 +2768,6 @@ async function renderLogistics() {
     const activeKind = state.filter._logistics || 'All';
     const q = (state.search._logistics || '').toLowerCase();
 
-    // 3. Filter based on active tab and search query
     let rows = [...venue, ...home, ...rentals];
     if (activeKind === 'Venue') rows = venue;
     if (activeKind === 'New home') rows = home;
@@ -2568,7 +2779,6 @@ async function renderLogistics() {
       );
     }
 
-    // 4. Sort: pending items first, then by status order
     const statusOrder = {
       'Not started': 0,
       'Packed for venue': 1,
@@ -2593,7 +2803,6 @@ async function renderLogistics() {
       return (a._row || 0) - (b._row || 0);
     });
 
-    // 5. Calculate stats for the top cards
     const venueOpen = venue.filter(r => (r['Status'] || 'Not started') !== 'Returned home').length;
     const homeOpen = home.filter(r => (r['Status'] || 'Not started') !== 'At new home').length;
     const rentalsOpen = rentals.filter(r => !isChecked(r['Returned'])).length;
@@ -2603,25 +2812,25 @@ async function renderLogistics() {
         <h1>Logistics</h1>
         <button class="btn btn-primary" id="lg-add">+ Add item</button>
       </div>
-      
+
       ${renderStats([
       { label: 'Venue — open', value: venueOpen, hint: `${venue.length} total` },
       { label: 'New home — open', value: homeOpen, hint: `${home.length} total` },
       { label: 'Rentals — due back', value: rentalsOpen, hint: `${rentals.length} total` }
     ])}
-      
+
       <div class="ql-controls">
         <input type="search" id="lg-search" placeholder="Search items…" value="${escapeHtml(state.search._logistics || '')}">
       </div>
-      
+
       <div class="chips">
         ${['All', 'Venue', 'New home', 'Rentals'].map(k =>
       `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${k}">${k}</button>`
     ).join('')}
       </div>
-      
+
       <div id="lg-add-strip"></div>
-      
+
       <div class="ql-list" id="lg-list">
         ${rows.length === 0
         ? `<div class="ql-empty">${q ? 'No matches' : 'Nothing here yet'}</div>`
@@ -2635,14 +2844,12 @@ async function renderLogistics() {
       </div>
     `;
 
-    // Bind Search
     const search = $('#lg-search');
     if (search) search.oninput = debounce(() => {
       state.search._logistics = search.value;
       renderLogistics();
     }, 200);
 
-    // Bind Filter Chips
     $$('.chip[data-kind]').forEach(chip => {
       chip.onclick = () => {
         state.filter._logistics = chip.dataset.kind;
@@ -2650,12 +2857,9 @@ async function renderLogistics() {
       };
     });
 
-    // Bind Add Button
     $('#lg-add').onclick = () => showLogisticsAdd(vSchema, hSchema, rSchema);
 
-    // Bind Row Clicks (Expand, Delete, etc.)
     $('#lg-list').onclick = async (e) => {
-      // If they clicked the dropdown, don't expand the row
       if (e.target.closest('.logistics-status-select')) return;
 
       const rowEl = e.target.closest('.ql-row');
@@ -2670,6 +2874,9 @@ async function renderLogistics() {
       if (!schema) return;
       const action = e.target.closest('[data-action]')?.dataset.action;
 
+      if (action === 'toggle') {
+        return toggleCheck(schema, detectFieldRoles(schema), id, rowEl);
+      }
       if (action === 'expand') return toggleExpand(schema, id);
       if (action === 'cancel') { state.expanded = null; return renderLogistics(); }
       if (action === 'save') return saveInline(schema, id, rowEl);
@@ -2683,7 +2890,6 @@ async function renderLogistics() {
       }
     };
 
-    // Bind Inline Status Dropdowns (Venue, Home, and Rentals)
     $$('.logistics-status-select').forEach(sel => {
       sel.onchange = async (e) => {
         e.stopPropagation();
@@ -2697,7 +2903,6 @@ async function renderLogistics() {
 
         if (sheetName === 'Rentals Tracker') {
           schema = rSchema;
-          // Map the dropdown string back to a boolean for the sheet
           payload = { 'Returned': newValue === 'true' };
         } else {
           if (sheetName === 'Things to take back to new home') schema = hSchema;
@@ -2710,11 +2915,11 @@ async function renderLogistics() {
 
         if (res.error) {
           toast('Save failed: ' + res.error);
-          sel.value = sel.dataset.prev; // rollback on failure
+          sel.value = sel.dataset.prev;
           sel.disabled = false;
         } else {
           toast('Status updated');
-          renderLogistics(); // re-render to re-sort and update counts
+          renderLogistics();
         }
       };
     });
@@ -2738,13 +2943,11 @@ function renderLogisticsRow(row, schema, destination) {
   if (destination === 'rental') {
     isDone = isChecked(row['Returned']);
 
-    // 1. Gather Rental Specific Data
     const qty = row['Quantity'] ? `<span class="pill">Qty: ${row['Quantity']}</span>` : '';
     const vendor = row['Vendor/Person'] ? `<span class="pill">🏢 ${escapeHtml(row['Vendor/Person'])}</span>` : '';
     const returnDateRaw = row['Date of Expected Return'];
     const returnTimeRaw = row['Time to return'];
 
-    // 2. Smart Date Formatting
     let dateHtml = '';
     if (returnDateRaw) {
       const d = parseSheetDate(returnDateRaw);
@@ -2757,14 +2960,13 @@ function renderLogisticsRow(row, schema, destination) {
 
       let dateClass = '';
       if (!isDone && daysLeft !== null) {
-        if (daysLeft < 0) dateClass = 'pill-red';       // Overdue
-        else if (daysLeft === 0) dateClass = 'pill-amber'; // Due today
+        if (daysLeft < 0) dateClass = 'pill-red';
+        else if (daysLeft === 0) dateClass = 'pill-amber';
       }
 
       dateHtml = `<span class="pill ${dateClass}">📅 Due ${dateStr}</span>`;
     }
 
-    // 3. The Dropdown (mapped to boolean strings)
     const statusHtml = `
       <select class="logistics-status-select" data-action="update-status" data-prev="${isDone}">
         <option value="false" ${!isDone ? 'selected' : ''}>Needs return</option>
@@ -2781,7 +2983,6 @@ function renderLogisticsRow(row, schema, destination) {
     `;
 
   } else {
-    // Venue & Home logic remains the same
     const badge = destination === 'venue'
       ? '<span class="pill">🏛 Venue run</span>'
       : '<span class="pill">🏠 New home</span>';
@@ -2815,7 +3016,7 @@ function renderLogisticsRow(row, schema, destination) {
               data-row="${row._row}"
               data-sheet="${escapeHtml(schema.sheet)}">
     <div class="ql-row-main">
-      
+
       <div class="ql-row-info" data-action="expand">
         <div class="ql-row-name">${escapeHtml(name)}</div>
         <div class="ql-row-meta">
@@ -2891,8 +3092,9 @@ function showLogisticsAdd(vSchema, hSchema, rSchema) {
     renderLogistics();
   };
 }
+
 // ============================================================
-// VIEW: Vendors (merged from 4 source sheets)
+// VIEW: Vendors
 // ============================================================
 
 async function renderVendors() {
@@ -2911,7 +3113,6 @@ async function renderVendors() {
 
     const named = vendors.filter(v => v.name);
 
-    // Filters
     const kinds = ['All', ...Array.from(new Set(named.map(v => v.kind)))];
     const activeKind = state.filter._vendors || 'All';
     const activeStatus = state.filter._vendors_status || 'Active';
@@ -2919,8 +3120,6 @@ async function renderVendors() {
 
     let filtered = named;
 
-    // Status Filter: Default hides 'Cut' vendors
-    // Define what it means to be successfully chosen
     const chosenStages = [
       'Chosen/Approved', 'Contract Sent', 'Contract Received', 'Contract Signed',
       'Contract Returned', 'Deposit Made', 'Shipped', 'Arrived', 'Picked Up'
@@ -2939,7 +3138,6 @@ async function renderVendors() {
       filtered = filtered.filter(v => Object.values(v).some(val => String(val).toLowerCase().includes(q)));
     }
 
-    // Alphabetical Sort (No more grouping by stage buckets)
     filtered.sort((a, b) => a.name.localeCompare(b.name));
 
     $('#view').innerHTML = `
@@ -2950,17 +3148,17 @@ async function renderVendors() {
           <button class="btn btn-primary" id="v-add">+ Add vendor</button>
         </div>
       </div>
-      
+
       <div id="v-add-strip"></div>
 
       <div class="ql-controls">
         <input type="search" id="v-search" placeholder="Search vendors, types, phones…" value="${escapeHtml(state.search._vendors || '')}">
       </div>
-      
+
       <div class="chips">
         ${kinds.map(k => `<button class="chip ${activeKind === k ? 'on' : ''}" data-kind="${escapeHtml(k)}">${escapeHtml(k)}</button>`).join('')}
       </div>
-      
+
       <div class="chips" style="margin-top:-4px;">
         <button class="chip ${activeStatus === 'Active' ? 'on' : ''}" data-status="Active">Active (No Cuts)</button>
         <button class="chip ${activeStatus === 'Chosen' ? 'on' : ''}" data-status="Chosen">Chosen/Approved</button>
@@ -3023,117 +3221,6 @@ async function renderVendors() {
   } catch (err) { setStatus('Failed'); toast(err.message); }
 }
 
-function showVendorAdd(sources, strip, existingVendors) {
-  if (!strip) return;
-  if (strip.firstChild) { strip.innerHTML = ''; return; }
-
-  const sourceOptions = sources.map(s => `<option value="${escapeHtml(s.sheet)}">${escapeHtml(s.kind)} Vendor</option>`).join('');
-  const allTypes = Array.from(new Set(existingVendors.map(v => v.type).filter(Boolean))).sort();
-
-  strip.innerHTML = `<div class="ql-quick-add" id="v-quick-add">
-    <div class="field field-compact">
-      <label>Source Sheet</label>
-      <select id="v-source">${sourceOptions}</select>
-    </div>
-    <div class="field field-compact">
-      <label>Vendor / Company</label>
-      <input id="v-name" placeholder="Name" required>
-    </div>
-    <div class="field field-compact">
-      <label>Type</label>
-      <select id="v-type">
-        <option value="">— Select Type —</option>
-        ${allTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('')}
-        <option value="Other">Other (Type manually)</option>
-      </select>
-      <input id="v-type-other" placeholder="Enter new type" style="display:none; margin-top:4px;">
-    </div>
-    <div class="field field-compact">
-      <label>Phone</label>
-      <input id="v-phone" placeholder="Phone number" type="tel">
-    </div>
-    <div class="field field-compact">
-      <label>Stage</label>
-      <select id="v-stage"></select>
-    </div>
-    <div class="ql-quick-actions">
-      <button type="button" class="btn" data-action="cancel">Cancel</button>
-      <button type="button" class="btn btn-primary" data-action="create">Add</button>
-    </div>
-  </div>`;
-
-  const form = $('#v-quick-add');
-  const sourceSel = $('#v-source');
-  const stageSel = $('#v-stage');
-
-  // Function to load the correct stages for the selected sheet
-  const updateStages = () => {
-    const sheetName = sourceSel.value;
-    const schema = state.schema.find(s => s.sheet === sheetName);
-
-    // All sheets now use 'Stage of Communication'
-    let opts = optionsForColumn(schema, 'Stage of Communication');
-
-    if (!opts || opts.length === 0) {
-      opts = ['Inquiries Made', 'Call Scheduled', 'Quote Received', 'Waiting on Final Proposal', 'Chosen/Approved', 'Paid'];
-    }
-
-    stageSel.innerHTML = `<option value="">— No stage —</option>` +
-      opts.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
-  };
-
-  // Run once on load, and every time the sheet changes
-  updateStages();
-  sourceSel.onchange = updateStages;
-
-  form.querySelector('input')?.focus();
-
-  $('#v-type').onchange = (e) => {
-    $('#v-type-other').style.display = e.target.value === 'Other' ? 'block' : 'none';
-    if (e.target.value === 'Other') $('#v-type-other').focus();
-  };
-
-  form.onclick = async (e) => {
-    const action = e.target.dataset.action;
-    if (action === 'cancel') { strip.innerHTML = ''; return; }
-    if (action !== 'create') return;
-
-    const sourceSheet = sourceSel.value;
-    const name = $('#v-name').value.trim();
-    if (!name) return toast('Please enter a vendor name');
-
-    let typeVal = $('#v-type').value;
-    if (typeVal === 'Other') typeVal = $('#v-type-other').value.trim();
-
-    const columnMap = {
-      'Wedding Vendor Sourcing': { name: 'Wedding Vendor/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' },
-      'Household Vendor Sourcing': { name: 'Name/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' },
-      'Food Vendor Sourcing': { name: 'Vendor', type: 'Food items', phone: 'Phone number', stage: 'Stage of Communication' },
-      'Honeymoon Vendor Sourcing': { name: 'Vendor/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' }
-    };
-
-    const map = columnMap[sourceSheet];
-    if (!map) return toast('Unknown vendor sheet');
-
-    const data = {};
-    data[map.name] = name;
-    if (typeVal) data[map.type] = typeVal;
-
-    const phoneVal = $('#v-phone').value.trim();
-    if (phoneVal) data[map.phone] = phoneVal;
-
-    const stageVal = stageSel.value;
-    if (stageVal) data[map.stage] = stageVal;
-
-    const res = await apiWrite('create', sourceSheet, data);
-    if (res.error) return toast('Add failed: ' + res.error);
-
-    toast('Vendor added');
-    strip.innerHTML = '';
-    renderVendors();
-  };
-}
-
 function normalizeVendor(row, src) {
   const stageField = ['Stage of Communication', 'Stage'].find(k => row[k] !== undefined) || 'Stage of Communication';
   return {
@@ -3160,16 +3247,13 @@ function renderVendorRow(v) {
   const tel = telLink(phone);
   const wa = waLink(phone);
 
-  // Dynamically get the options from the sheet's data validation
   const schema = state.schema.find(s => s.sheet === v._source);
   let stageOptions = optionsForColumn(schema, v._stageField);
 
-  // Fallback just in case the sheet has no validations set up
   if (!stageOptions || stageOptions.length === 0) {
     stageOptions = ['Inquiries Made', 'Call Scheduled', 'Quote Received', 'Waiting on Final Proposal', 'Chosen/Approved', 'Paid', 'Cut - Budget', 'Cut - don\'t trust', 'Cut - Other'];
   }
 
-  // Make sure the current stage is in the list so it shows up properly
   if (v.stage && !stageOptions.includes(v.stage)) {
     stageOptions.push(v.stage);
   }
@@ -3223,6 +3307,7 @@ function openVendorEditor(card, vendor) {
     { key: findKey('Type', 'Food items'), label: 'Type' },
     { key: findKey('Contact Person'), label: 'Contact person' },
     { key: findKey('Phone number', 'Phone numbers'), label: 'Phone' },
+    { key: findKey('Email'), label: 'Email', type: 'email' },
     { key: findKey('Address', 'Location'), label: 'Address' },
     { key: findKey('City/State'), label: 'City / State' },
     { key: findKey('Price', 'Price(for comparison)'), label: 'Price' },
@@ -3263,6 +3348,114 @@ function openVendorEditor(card, vendor) {
   };
 }
 
+function showVendorAdd(sources, strip, existingVendors) {
+  if (!strip) return;
+  if (strip.firstChild) { strip.innerHTML = ''; return; }
+
+  const sourceOptions = sources.map(s => `<option value="${escapeHtml(s.sheet)}">${escapeHtml(s.kind)} Vendor</option>`).join('');
+  const allTypes = Array.from(new Set(existingVendors.map(v => v.type).filter(Boolean))).sort();
+
+  strip.innerHTML = `<div class="ql-quick-add" id="v-quick-add">
+    <div class="field field-compact">
+      <label>Source Sheet</label>
+      <select id="v-source">${sourceOptions}</select>
+    </div>
+    <div class="field field-compact">
+      <label>Vendor / Company</label>
+      <input id="v-name" placeholder="Name" required>
+    </div>
+    <div class="field field-compact">
+      <label>Type</label>
+      <select id="v-type">
+        <option value="">— Select Type —</option>
+        ${allTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('')}
+        <option value="Other">Other (Type manually)</option>
+      </select>
+      <input id="v-type-other" placeholder="Enter new type" style="display:none; margin-top:4px;">
+    </div>
+    <div class="field field-compact">
+      <label>Phone</label>
+      <input id="v-phone" placeholder="Phone number" type="tel">
+    </div>
+    <div class="field field-compact">
+      <label>Stage</label>
+      <select id="v-stage"></select>
+    </div>
+    <div class="ql-quick-actions">
+      <button type="button" class="btn" data-action="cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" data-action="create">Add</button>
+    </div>
+  </div>`;
+
+  const form = $('#v-quick-add');
+  const sourceSel = $('#v-source');
+  const stageSel = $('#v-stage');
+
+  const updateStages = () => {
+    const sheetName = sourceSel.value;
+    const schema = state.schema.find(s => s.sheet === sheetName);
+
+    let opts = optionsForColumn(schema, 'Stage of Communication');
+
+    if (!opts || opts.length === 0) {
+      opts = ['Inquiries Made', 'Call Scheduled', 'Quote Received', 'Waiting on Final Proposal', 'Chosen/Approved', 'Paid'];
+    }
+
+    stageSel.innerHTML = `<option value="">— No stage —</option>` +
+      opts.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+  };
+
+  updateStages();
+  sourceSel.onchange = updateStages;
+
+  form.querySelector('input')?.focus();
+
+  $('#v-type').onchange = (e) => {
+    $('#v-type-other').style.display = e.target.value === 'Other' ? 'block' : 'none';
+    if (e.target.value === 'Other') $('#v-type-other').focus();
+  };
+
+  form.onclick = async (e) => {
+    const action = e.target.dataset.action;
+    if (action === 'cancel') { strip.innerHTML = ''; return; }
+    if (action !== 'create') return;
+
+    const sourceSheet = sourceSel.value;
+    const name = $('#v-name').value.trim();
+    if (!name) return toast('Please enter a vendor name');
+
+    let typeVal = $('#v-type').value;
+    if (typeVal === 'Other') typeVal = $('#v-type-other').value.trim();
+
+    const columnMap = {
+      'Wedding Vendor Sourcing': { name: 'Wedding Vendor/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' },
+      'Household Vendor Sourcing': { name: 'Name/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' },
+      'Food Vendor Sourcing': { name: 'Vendor', type: 'Food items', phone: 'Phone number', stage: 'Stage of Communication' },
+      'Honeymoon Vendor Sourcing': { name: 'Vendor/Company', type: 'Type', phone: 'Phone number', stage: 'Stage of Communication' }
+    };
+
+    const map = columnMap[sourceSheet];
+    if (!map) return toast('Unknown vendor sheet');
+
+    const data = {};
+    data[map.name] = name;
+    if (typeVal) data[map.type] = typeVal;
+
+    const phoneVal = $('#v-phone').value.trim();
+    if (phoneVal) data[map.phone] = phoneVal;
+
+    const stageVal = stageSel.value;
+    if (stageVal) data[map.stage] = stageVal;
+
+    const res = await apiWrite('create', sourceSheet, data);
+    if (res.error) return toast('Add failed: ' + res.error);
+
+    toast('Vendor added');
+    strip.innerHTML = '';
+    renderVendors();
+  };
+}
+
 // ============================================================
 // VIEW: Global search
 // ============================================================
@@ -3277,7 +3470,6 @@ async function renderSearch() {
     .map(s => s.sheet);
   const unique = Array.from(new Set(sources));
 
-  // Fetch any missing sheets
   await Promise.all(unique.map(async name => {
     if (state.data[name]) return;
     const r = await apiGetRows(name);
@@ -3312,7 +3504,6 @@ async function renderSearch() {
         return `<h2>${escapeHtml(sch ? sch.label : r.sheet)} <span class="pill">${r.matches.length}</span></h2>
           <div class="ql-list">
             ${r.matches.slice(0, 10).map(row => {
-          // Show only non-empty fields in preview
           const preview = Object.entries(row)
             .filter(([k, v]) => k !== '_row' && v != null && v !== '' && String(v).length < 60)
             .slice(0, 3)
@@ -3339,13 +3530,10 @@ async function renderSearch() {
       }).join('')}
   `;
 
-  // Bind click events to the search results
   $$('.search-result-row').forEach(el => {
     el.onclick = () => {
       const route = el.dataset.route;
       const id = el.dataset.id;
-
-      // Store the intended expansion, then change the URL hash
       state.pendingExpand = { sheet: route, id: id };
       location.hash = '#/' + encodeURIComponent(route);
     };
@@ -3373,27 +3561,34 @@ function renderLinkView(schema) {
 function renderNav() {
   const nav = $('#nav'); if (!nav) return;
 
-  // Hide the merged sheets so they don't show up as individual tabs
   const HIDDEN_SHEETS = [
     'Gifts Received',
     'Cash Contributions',
     'Things to get to and from venue',
     'Things to take back to new home',
-    'Rentals Tracker'
+    'Rentals Tracker',
+    'SolarCalc'
   ];
 
-  const items = [];
-  VIRTUAL_NAV.forEach(v => items.push({ route: v.route, label: v.label, order: v.order }));
+  const usher = isUsherMode();
 
-  // Add all visible sheets EXCEPT the hidden ones
+  const items = [];
+  VIRTUAL_NAV.forEach(v => {
+    if (state.postWedding && !['_gifts', '_logistics'].includes(v.route)) return;
+    if (usher && !USHER_ALLOWED_ROUTES.includes(v.route)) return;
+    items.push({ route: v.route, label: v.label, order: v.order });
+  });
+
   state.schema
     .filter(s => s.visible && s.type !== 'link' && !HIDDEN_SHEETS.includes(s.sheet))
     .forEach(s => {
+      if (state.postWedding) return;
+      if (usher && !USHER_ALLOWED_ROUTES.includes(s.sheet)) return;
       items.push({ route: s.sheet, label: s.label, order: s.sortOrder });
     });
 
-  // Links (external)
   state.schema.filter(s => s.type === 'link').forEach(s => {
+    if (usher) return; // ushers don't get external links
     items.push({ route: '__link__' + s.sheet, label: s.label + ' ↗', order: s.sortOrder, url: s.url });
   });
 
@@ -3406,15 +3601,41 @@ function renderNav() {
     const active = state.route === it.route ? 'class="active"' : '';
     return `<a href="#/${encodeURIComponent(it.route)}" ${active}>${escapeHtml(it.label)}</a>`;
   }).join('');
+
+  // Usher mode badge at the bottom of the sidebar
+  if (usher) {
+    const badge = document.createElement('div');
+    badge.className = 'usher-badge';
+    badge.textContent = '🎟️ Usher mode';
+    nav.appendChild(badge);
+  }
+
+  const footer = $('.sidebar-footer');
+  if (footer && !$('#mode-toggle')) {
+    // Ushers don't get the Post-Wedding toggle
+    if (usher) return;
+
+    const btn = document.createElement('button');
+    btn.id = 'mode-toggle';
+    btn.className = 'btn btn-ghost';
+    btn.innerHTML = state.postWedding ? '🔙 Back to Planning' : '🎉 Post-Wedding Mode';
+    btn.style.color = state.postWedding ? 'var(--accent)' : '';
+    btn.onclick = () => {
+      state.postWedding = !state.postWedding;
+      localStorage.setItem('postWedding', state.postWedding ? '1' : '0');
+      renderNav();
+      routeTo(state.postWedding ? '_gifts' : '_overview');
+    };
+    footer.appendChild(btn);
+  }
 }
 
 async function routeTo(route) {
   state.route = route;
 
-  // Check if we arrived here from a search result
   if (state.pendingExpand && state.pendingExpand.sheet === route) {
     state.expanded = route + ':' + state.pendingExpand.id;
-    state.pendingExpand = null; // clear it so it doesn't stick
+    state.pendingExpand = null;
   } else {
     state.expanded = null;
   }
@@ -3450,23 +3671,17 @@ function initMenuToggle() {
   const body = document.body;
   if (!btn || !sidebar || !backdrop) return;
 
-  // Must match the CSS breakpoint (max-width: 900px / min-width: 901px).
   const isMobile = () => window.matchMedia('(max-width: 900px)').matches;
 
-  // Restore persisted desktop collapse preference on boot.
   if (!isMobile() && localStorage.getItem('sidebarCollapsed') === '1') {
     body.classList.add('sidebar-collapsed');
   }
 
   btn.onclick = () => {
     if (isMobile()) {
-      // Mobile: slide-in drawer, unchanged from before.
       sidebar.classList.toggle('open');
       backdrop.classList.toggle('show');
     } else {
-      // Desktop: collapse / expand via a body-level class so the CSS
-      // can also reposition the toggle button (which is a sibling of
-      // #app, not a descendant). Persist the choice.
       const collapsed = body.classList.toggle('sidebar-collapsed');
       localStorage.setItem('sidebarCollapsed', collapsed ? '1' : '0');
     }
@@ -3477,8 +3692,6 @@ function initMenuToggle() {
     backdrop.classList.remove('show');
   };
 
-  // Close the mobile drawer when a nav link is tapped.
-  // Guarded so it's a no-op on desktop, where the sidebar isn't a drawer.
   document.addEventListener('click', (e) => {
     if (!isMobile()) return;
     if (e.target.closest('#nav a') || e.target.closest('.sidebar a')) {
@@ -3488,7 +3701,6 @@ function initMenuToggle() {
   });
 }
 
-
 // ============================================================
 // AUTHENTICATION & BOOT
 // ============================================================
@@ -3497,12 +3709,10 @@ async function boot() {
   const savedSecret = localStorage.getItem('wedding_secret');
 
   if (savedSecret) {
-    // If they already logged in previously, skip the login screen
     CONFIG.secret = savedSecret;
     document.getElementById('login-screen').style.display = 'none';
     await startApp();
   } else {
-    // Show the login screen
     const loginBtn = document.getElementById('login-btn');
     const loginInput = document.getElementById('login-password');
     const loginError = document.getElementById('login-error');
@@ -3516,18 +3726,15 @@ async function boot() {
       loginBtn.textContent = 'Checking...';
       loginError.style.display = 'none';
 
-      // Temporarily set the secret to test it
       CONFIG.secret = enteredSecret;
 
       try {
         const res = await apiGetSchema();
         if (res.error === 'unauthorized') {
-          // Wrong password
           loginBtn.textContent = 'Unlock';
           loginError.style.display = 'block';
           loginInput.value = '';
         } else {
-          // Success! Save to browser and boot the app
           localStorage.setItem('wedding_secret', enteredSecret);
           document.getElementById('login-screen').style.display = 'none';
           await startApp();
@@ -3544,7 +3751,6 @@ async function boot() {
   }
 }
 
-// Move the actual app startup logic here
 async function startApp() {
   try {
     setStatus('Loading schema…');
@@ -3559,8 +3765,17 @@ async function startApp() {
       return;
     }
 
+    // Route: ushers land on Check-in, couple lands on Overview (or their hash)
+    const usher = isUsherMode();
     const hash = location.hash.replace('#/', '');
-    state.route = hash ? decodeURIComponent(hash) : '_overview';
+    if (usher) {
+      state.route = '_checkin';
+      location.hash = '#/_checkin';
+    } else if (hash) {
+      state.route = decodeURIComponent(hash);
+    } else {
+      state.route = '_overview';
+    }
 
     renderNav();
     bindGlobalSearch();
@@ -3586,7 +3801,7 @@ if (refreshBtn) refreshBtn.onclick = () => {
 const lockBtn = $('#lock-btn');
 if (lockBtn) lockBtn.onclick = () => {
   localStorage.removeItem('wedding_secret');
-  location.reload(); // This reloads the page and shows the login screen again
+  location.reload();
 };
-// Start the app
+
 boot();
