@@ -681,7 +681,7 @@ async function renderView() {
     renderQuickList: renderQuickList,
     renderBudget: renderBudget,
     renderGuests: renderGuests,
-    renderGifts: renderGifts,
+    // renderGifts: renderGifts,
     renderDayOfSchedule: renderDayOfSchedule // 👈 Add this line
   };
   const fn = map[schema.view] || renderQuickList;
