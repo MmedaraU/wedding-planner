@@ -792,15 +792,8 @@ async function checkInGroup(row) {
       return;
     }
 
-    const input = window.prompt(
-      `${g['Group Name']}: how many arrived? (${remaining} remaining)`,
-      remaining >= 5 ? '' : '1'
-    );
-    if (input === null) return;
-    const n = Math.max(1, Math.min(remaining, Number(input) || 1));
-
     const res2 = await apiWriteWithQueue('update', 'Guest List', {
-      '_delta_remaining': -n,
+      '_delta_remaining': -1,
       'Check-in Time': new Date().toISOString(),
       'Checked In By': getUsherId()
     }, String(row), row);
@@ -809,7 +802,7 @@ async function checkInGroup(row) {
       toast('Check-in failed: ' + res2.error);
       return;
     }
-    toast(`Checked in ${n} from ${g['Group Name']}`);
+    toast('Checked in 1 from ' + g['Group Name']);
     refreshCheckin();
   } catch (err) {
     toast('Check-in failed: ' + err.message);
