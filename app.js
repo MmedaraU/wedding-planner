@@ -179,6 +179,75 @@ async function apiWrite(action, sheetName, data, id, row) {
 }
 
 // ============================================================
+// OFFLINE QUEUE
+// ============================================================
+
+function queueCheckin(payload) {
+  const queue = JSON.parse(localStorage.getItem('checkin_queue') || '[]');
+  queue.push({ ...payload, queued_at: Date.now() });
+  localStorage.setItem('checkin_queue', JSON.stringify(queue));
+  updateQueueBanner();
+}
+
+async function apiWriteWithQueue(action, sheetName, data, id, row) {
+  try {
+    const res = await apiWrite(action, sheetName, data, id, row);
+    if (res.error) {
+      // Network-ish errors → queue. Logic errors → fail fast.
+      if (/network|timeout|failed to fetch|busy/i.test(res.error)) {
+        queueCheckin({ action, sheetName, data, id, row });
+        return { ok: true, queued: true };
+      }
+    }
+    return res;
+  } catch (err) {
+    queueCheckin({ action, sheetName, data, id, row });
+    return { ok: true, queued: true };
+  }
+}
+
+async function flushQueue() {
+  const queue = JSON.parse(localStorage.getItem('checkin_queue') || '[]');
+  if (!queue.length) return;
+  const remaining = [];
+  for (const item of queue) {
+    try {
+      const res = await apiWrite(item.action, item.sheetName, item.data, item.id, item.row);
+      if (res.error) remaining.push(item);
+    } catch (e) {
+      remaining.push(item);
+    }
+  }
+  localStorage.setItem('checkin_queue', JSON.stringify(remaining));
+  updateQueueBanner();
+  if (!remaining.length && queue.length) toast('Offline check-ins synced ✓');
+}
+
+function updateQueueBanner() {
+  const queue = JSON.parse(localStorage.getItem('checkin_queue') || '[]');
+  let banner = document.getElementById('queue-banner');
+  if (!queue.length) {
+    if (banner) banner.remove();
+    return;
+  }
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'queue-banner';
+    banner.className = 'queue-banner';
+    document.body.appendChild(banner);
+  }
+  banner.textContent = `⏳ ${queue.length} check-in${queue.length === 1 ? '' : 's'} pending — will sync when online`;
+}
+
+// Flush triggers
+if (typeof window !== 'undefined') {
+  window.addEventListener('load', () => { setTimeout(flushQueue, 1000); });
+  window.addEventListener('online', flushQueue);
+  setInterval(flushQueue, 10000);
+}
+
+
+// ============================================================
 // Utilities
 // ============================================================
 
@@ -548,92 +617,24 @@ async function render() {
 // VIEW: Check-in (new)
 // ============================================================
 
-async function renderCheckin() {
-  setStatus('Loading check-in…');
-  try {
-    const res = await apiGetRows('Guest List');
-    if (res.error) throw new Error(res.error);
-    const all = res.rows || [];
-
-    const guests = all.filter(r => {
-      const resp = String(r['Guest Response'] || '').trim();
-      return resp === 'Coming' || resp === 'Attended';
-    });
-
-    const groups = guests.filter(r => String(r['Group Name'] || '').trim() !== '');
-    const individuals = guests.filter(r => String(r['Group Name'] || '').trim() === '');
-
-    const individualsCheckedIn = individuals.filter(r =>
-      String(r['Check-in Status'] || '').trim() === 'Checked in'
-    ).length;
-
-    let groupCheckedIn = 0;
-    let groupTotal = 0;
-    groups.forEach(g => {
-      const total = Number(g['Number to expect'] || 0);
-      const remaining = Number(g['Check-ins Remaining'] || 0);
-      groupTotal += total;
-      groupCheckedIn += Math.max(0, total - remaining);
-    });
-
-    const totalCheckedIn = individualsCheckedIn + groupCheckedIn;
-    const totalExpected = individuals.length + groupTotal;
-
-    $('#view').innerHTML = `
-      <div class="checkin-header">
-        <div class="checkin-stats">
-          <span class="checkin-stat">
-            <strong>${totalCheckedIn}</strong> / ${totalExpected} checked in
-          </span>
-          <button class="btn-refresh-checkin" onclick="refreshCheckin()">↻ Refresh</button>
-        </div>
-        <input type="search"
-               id="checkin-search"
-               class="checkin-search"
-               placeholder="Search by name or group…"
-               oninput="filterCheckin(this.value)"
-               autocomplete="off">
-      </div>
-
-      <div class="checkin-section">
-        <h2>Individuals <small>(${individualsCheckedIn} / ${individuals.length})</small></h2>
-        <div class="checkin-list">
-          ${individuals.length === 0
-        ? '<p class="checkin-empty">No individuals marked Coming yet.</p>'
-        : individuals.map(renderCheckinRow).join('')}
-        </div>
-      </div>
-
-      <div class="checkin-section">
-        <h2>Groups <small>(${groupCheckedIn} / ${groupTotal})</small></h2>
-        <div class="checkin-list">
-          ${groups.length === 0
-        ? '<p class="checkin-empty">No group invites yet.</p>'
-        : groups.map(renderGroupRow).join('')}
-        </div>
-      </div>
-    `;
-
-    setStatus('Synced ' + new Date().toLocaleTimeString());
-  } catch (err) {
-    setStatus('Failed'); toast(err.message);
-  }
-}
-
 function renderCheckinRow(g) {
   const checked = String(g['Check-in Status'] || '').trim() === 'Checked in';
   const name = escapeHtml(g['Names'] || '(unnamed)');
+  const code = escapeHtml(g['Check-in Code'] || '');
   const time = g['Check-in Time'] ? formatCheckinTime(g['Check-in Time']) : '';
 
   return `
     <div class="checkin-row ${checked ? 'checked' : ''}"
-         data-name="${escapeHtml(g['Names'] || '')}">
+         data-name="${escapeHtml(g['Names'] || '')}"
+         data-code="${code}">
       <span class="checkin-name">
         ${name}
+        ${code ? `<small class="checkin-code">${code}</small>` : ''}
         ${time ? `<small class="checkin-time">${time}</small>` : ''}
       </span>
       ${checked
-      ? `<span class="checkin-done">✓ Checked in</span>`
+      ? `<span class="checkin-done">✓ Checked in</span>
+           <button class="btn-undo-small" onclick="undoCheckInIndividual(${g._row})" title="Undo">↺</button>`
       : `<button class="btn-checkin" onclick="checkInIndividual(${g._row})">✓ Check in</button>`
     }
     </div>
@@ -642,9 +643,47 @@ function renderCheckinRow(g) {
 
 function renderGroupRow(g) {
   const total = Number(g['Number to expect'] || 0);
-  const remaining = Number(g['Check-ins Remaining'] || 0);
+  const rawRemaining = g['Check-ins Remaining'];
+  const remaining = (rawRemaining === '' || rawRemaining == null)
+    ? total
+    : Number(rawRemaining);
   const checkedIn = Math.max(0, total - remaining);
-  const full = remaining <= 0;
+  const full = remaining <= 0 && total > 0;
+  const label = escapeHtml(g['Group Name'] || '(group)');
+  const code = escapeHtml(g['Check-in Code'] || '');
+
+  return `
+    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
+         data-name="${escapeHtml(g['Group Name'] || '')}"
+         data-code="${code}">
+      <span class="checkin-name">
+        ${label}
+        ${code ? `<small class="checkin-code">${code}</small>` : ''}
+        <small>(${checkedIn} / ${total} checked in)</small>
+      </span>
+      <span class="checkin-actions">
+        ${full
+      ? `<span class="checkin-full">FULL</span>`
+      : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+ Check in</button>`
+    }
+        ${checkedIn > 0
+      ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo one">−1</button>`
+      : ''
+    }
+      </span>
+    </div>
+  `;
+}
+
+
+function renderGroupRow(g) {
+  const total = Number(g['Number to expect'] || 0);
+  const rawRemaining = g['Check-ins Remaining'];
+  const remaining = (rawRemaining === '' || rawRemaining == null)
+    ? total
+    : Number(rawRemaining);
+  const checkedIn = Math.max(0, total - remaining);
+  const full = remaining <= 0 && total > 0;
   const label = escapeHtml(g['Group Name'] || '(group)');
 
   return `
@@ -678,13 +717,30 @@ function formatCheckinTime(raw) {
 
 async function checkInIndividual(row) {
   try {
-    await apiWrite('update', 'Guest List', {
+    const res = await apiWriteWithQueue('update', 'Guest List', {
       'Check-in Status': 'Checked in',
-      'Check-in Time': new Date().toISOString()
+      'Check-in Time': new Date().toISOString(),
+      'Checked In By': getUsherId()
     }, String(row), row);
+    if (res.error) { toast('Check-in failed: ' + res.error); return; }
     refreshCheckin();
   } catch (err) {
     toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function undoCheckInIndividual(row) {
+  try {
+    const res = await apiWriteWithQueue('update', 'Guest List', {
+      'Check-in Status': 'Not checked in',
+      'Check-in Time': '',
+      'Checked In By': ''
+    }, String(row), row);
+    if (res.error) { toast('Undo failed: ' + res.error); return; }
+    toast('Check-in undone');
+    refreshCheckin();
+  } catch (err) {
+    toast('Undo failed: ' + err.message);
   }
 }
 
@@ -694,21 +750,41 @@ async function checkInGroup(row) {
     const g = (res.rows || []).find(r => r._row === row);
     if (!g) return;
 
-    const remaining = Number(g['Check-ins Remaining'] || 0);
+    const total = Number(g['Number to expect'] || 0);
+    const rawRemaining = g['Check-ins Remaining'];
+    const remaining = (rawRemaining === '' || rawRemaining == null)
+      ? total
+      : Number(rawRemaining);
+
     if (remaining <= 0) {
       toast('This group is full');
       return;
     }
 
-    await apiWrite('update', 'Guest List', {
-      'Check-ins Remaining': remaining - 1,
-      'Check-in Time': new Date().toISOString()
+    const input = window.prompt(
+      `${g['Group Name']}: how many arrived? (${remaining} remaining)`,
+      remaining >= 5 ? '' : '1'
+    );
+    if (input === null) return;   // cancelled
+    const n = Math.max(1, Math.min(remaining, Number(input) || 1));
+
+    const res2 = await apiWriteWithQueue('update', 'Guest List', {
+      '_delta_remaining': -n,
+      'Check-in Time': new Date().toISOString(),
+      'Checked In By': getUsherId()
     }, String(row), row);
+
+    if (res2.error) {
+      toast('Check-in failed: ' + res2.error);
+      return;
+    }
+    toast(`Checked in ${n} from ${g['Group Name']}`);
     refreshCheckin();
   } catch (err) {
     toast('Check-in failed: ' + err.message);
   }
 }
+
 
 async function undoCheckInGroup(row) {
   try {
@@ -716,11 +792,23 @@ async function undoCheckInGroup(row) {
     const g = (res.rows || []).find(r => r._row === row);
     if (!g) return;
 
-    const remaining = Number(g['Check-ins Remaining'] || 0);
     const total = Number(g['Number to expect'] || 0);
+    const rawRemaining = g['Check-ins Remaining'];
+    const remaining = (rawRemaining === '' || rawRemaining == null)
+      ? total
+      : Number(rawRemaining);
+
     if (remaining >= total) return;
 
-    await apiWrite('update', 'Guest List', { 'Check-ins Remaining': remaining + 1 }, String(row), row);
+    const res2 = await apiWriteWithQueue('update', 'Guest List', {
+      '_delta_remaining': 1
+    }, String(row), row);
+
+    if (res2.error) {
+      toast('Undo failed: ' + res2.error);
+      return;
+    }
+    toast('Undone');
     refreshCheckin();
   } catch (err) {
     toast('Undo failed: ' + err.message);
@@ -731,7 +819,9 @@ function filterCheckin(query) {
   const q = String(query || '').toLowerCase().trim();
   document.querySelectorAll('.checkin-row').forEach(el => {
     const name = (el.dataset.name || '').toLowerCase();
-    el.style.display = !q || name.includes(q) ? '' : 'none';
+    const code = (el.dataset.code || '').toLowerCase();
+    const match = !q || name.includes(q) || code.includes(q);
+    el.style.display = match ? '' : 'none';
   });
 }
 
@@ -739,6 +829,76 @@ function refreshCheckin() {
   if (state.data && state.data['Guest List']) delete state.data['Guest List'];
   if (state.dataTime) delete state.dataTime['Guest List'];
   render();
+}
+
+function getUsherId() {
+  let id = localStorage.getItem('usher_id');
+  if (!id) {
+    id = prompt('What station are you? (e.g. "Door 1", "Usher A")') || 'Unknown';
+    localStorage.setItem('usher_id', id);
+  }
+  return id;
+}
+
+function showWalkInDialog() {
+  const modal = document.createElement('div');
+  modal.className = 'modal';
+  modal.innerHTML = `
+    <div class="modal-content">
+      <h2>Add walk-in</h2>
+      <form id="walkin-form">
+        <div class="field">
+          <label>Name</label>
+          <input name="name" required placeholder="Guest name">
+        </div>
+        <div class="field">
+          <label>Group (optional)</label>
+          <input name="group" placeholder="Leave blank for individual">
+        </div>
+        <div class="field">
+          <label>Number (for group)</label>
+          <input name="count" type="number" value="1" min="1">
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" data-action="cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add &amp; Check in</button>
+        </div>
+      </form>
+    </div>
+  `;
+  document.body.appendChild(modal);
+  const form = modal.querySelector('#walkin-form');
+
+  modal.querySelector('[data-action="cancel"]').onclick = () => modal.remove();
+  modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const data = {};
+    new FormData(form).forEach((v, k) => { data[k] = String(v).trim(); });
+    if (!data.name) return;
+
+    const count = Number(data.count) || 1;
+    const payload = {
+      'Names': data.name,
+      'Number to expect': count,
+      'Guest Response': 'Coming',
+      'Category': 'Walk-in',
+      'Check-in Status': 'Checked in',
+      'Check-in Time': new Date().toISOString(),
+      'Checked In By': getUsherId()
+    };
+    if (data.group) {
+      payload['Group Name'] = data.group;
+      payload['Check-ins Remaining'] = 0;  // all just arrived
+    }
+
+    const res = await apiWriteWithQueue('create', 'Guest List', payload);
+    if (res.error) return toast('Add failed: ' + res.error);
+    modal.remove();
+    toast('Walk-in added & checked in');
+    refreshCheckin();
+  };
 }
 
 // ============================================================

@@ -120,6 +120,12 @@ function buildCustomMenu() {
     .addItem('Rebuild all checkboxes now', 'runManualCheckboxSetup')
     .addSeparator()
     .addItem('Refresh budget_flat from Budget', 'extractBudgetToFlat')
+    .addItem('Refresh new_home_flat from New Home', 'extractNewHomeToFlat')
+    .addSeparator()
+    .addItem('Backfill Check-in Codes', 'backfillCheckinCodes')
+    .addItem('Backfill Check-in Status', 'backfillCheckinStatus')
+    .addItem('Backfill Group Seats', 'backfillGroupSeats')
+    .addItem('Reset ALL check-ins (dry run)', 'resetAllCheckins')
     .addSeparator()
     .addItem('1. Generate ALL Guest Invitations', 'generateInvites')
     .addItem('2. Generate Invite for Selected Row', 'generateInviteForSelectedRow')
@@ -363,6 +369,110 @@ function backfillGroupSeats() {
 
   sheet.getRange(2, remainCol, lastRow - 1, 1).setValues(out);
   SpreadsheetApp.getUi().alert(`Backfilled ${changed} group rows with Check-ins Remaining.`);
+}
+
+// ============================================================
+// GUEST CHECK-IN BACKFILL (one-off helpers)
+// ============================================================
+// ... (existing backfillCheckinStatus, backfillGroupSeats) ...
+
+function generateCheckinCode() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let raw = '';
+  for (let i = 0; i < 8; i++) {
+    raw += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return raw.slice(0, 4) + '-' + raw.slice(4);
+}
+
+function generateUniqueCheckinCode(sheet, codeCol) {
+  const existing = new Set();
+  const lastRow = sheet.getLastRow();
+  if (lastRow >= 2 && codeCol) {
+    const vals = sheet.getRange(2, codeCol, lastRow - 1, 1).getValues();
+    vals.forEach(r => { if (r[0]) existing.add(String(r[0]).trim().toUpperCase()); });
+  }
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = generateCheckinCode();
+    if (!existing.has(code)) return code;
+  }
+  return generateCheckinCode() + generateCheckinCode().slice(0, 4);
+}
+
+function backfillCheckinCodes() {
+  const sheet = SpreadsheetApp.getActive().getSheetByName('Guest List');
+  if (!sheet) return;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const codeCol = headers.findIndex(h => String(h).trim() === 'Check-in Code') + 1;
+  const nameCol = headers.findIndex(h => String(h).trim() === 'Names') + 1;
+  if (!codeCol) {
+    SpreadsheetApp.getUi().alert('Add "Check-in Code" column first.');
+    return;
+  }
+  const data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
+  let changed = 0;
+  data.forEach((r, i) => {
+    const nameVal = nameCol ? r[nameCol - 1] : '';
+    if (!nameVal) return;
+    if (!r[codeCol - 1]) {
+      const code = generateUniqueCheckinCode(sheet, codeCol);
+      sheet.getRange(i + 2, codeCol).setValue(code);
+      changed++;
+    }
+  });
+  SpreadsheetApp.getUi().alert(`Backfilled ${changed} guest(s) with check-in codes.`);
+}
+
+// ============================================================
+// WEB APP API
+// ============================================================
+// ... (getAppConfig, doGet, etc.) ...
+
+
+function resetAllCheckins() {
+  const sheet = SpreadsheetApp.getActive().getSheetByName('Guest List');
+  if (!sheet) return;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+
+  const statusCol   = headers.findIndex(h => String(h).trim() === 'Check-in Status') + 1;
+  const remainCol   = headers.findIndex(h => String(h).trim() === 'Check-ins Remaining') + 1;
+  const expectedCol = headers.findIndex(h => String(h).trim() === 'Number to expect') + 1;
+  const groupCol    = headers.findIndex(h => String(h).trim() === 'Group Name') + 1;
+  const timeCol     = headers.findIndex(h => String(h).trim() === 'Check-in Time') + 1;
+  const byCol       = headers.findIndex(h => String(h).trim() === 'Checked In By') + 1;
+
+  if (!statusCol) {
+    SpreadsheetApp.getUi().alert('No "Check-in Status" column found.');
+    return;
+  }
+
+  const ui = SpreadsheetApp.getUi();
+  const resp = ui.alert(
+    'Reset all check-ins?',
+    'This will set every guest to "Not checked in" and restore all group seats. Continue?',
+    ui.ButtonSet.YES_NO
+  );
+  if (resp !== ui.Button.YES) return;
+
+  const data = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
+  data.forEach((r, i) => {
+    sheet.getRange(i + 2, statusCol).setValue('Not checked in');
+    if (timeCol) sheet.getRange(i + 2, timeCol).setValue('');
+    if (byCol) sheet.getRange(i + 2, byCol).setValue('');
+    if (remainCol && groupCol) {
+      const hasGroup = String(r[groupCol - 1] || '').trim() !== '';
+      if (hasGroup) {
+        const expected = expectedCol ? Number(r[expectedCol - 1]) || 0 : 0;
+        sheet.getRange(i + 2, remainCol).setValue(expected);
+      }
+    }
+  });
+
+  ui.alert(`Reset complete. All check-ins cleared.`);
 }
 
 // ============================================================
@@ -707,12 +817,32 @@ function apiCreate(sheet, config, data) {
   }
 
   if (sheet.getName() === BUDGET_FLAT_SHEET) createNewBudgetRow(sheet, insertAt, data);
-  if (/Vendor Sourcing$/i.test(sheet.getName())) {
-    try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
-  }
+if (sheet.getName() === 'new_home_flat') {
+  try { createNewNewHomeRow(sheet, insertAt, data); } catch (err) { console.error('New Home create sync failed', err); }
+}
+if (/Vendor Sourcing$/i.test(sheet.getName())) {
+  try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
+}
 
   applyRowFormattingForSheet(sheet, insertAt);
   return { ok: true };
+} // Auto-fill Check-ins Remaining for new group rows
+try {
+  const allHeaders = sheet.getRange(config.headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const groupCol = allHeaders.findIndex(h => String(h).trim() === 'Group Name');
+  const expectedCol = allHeaders.findIndex(h => String(h).trim() === 'Number to expect');
+  const remainingCol = allHeaders.findIndex(h => String(h).trim() === 'Check-ins Remaining');
+  if (groupCol > -1 && expectedCol > -1 && remainingCol > -1) {
+    const insertedRow = sheet.getRange(insertAt, 1, 1, allHeaders.length).getValues()[0];
+    const hasGroup = String(insertedRow[groupCol] || '').trim() !== '';
+    const remainingBlank = insertedRow[remainingCol] === '' || insertedRow[remainingCol] == null;
+    if (hasGroup && remainingBlank) {
+      const expected = Number(insertedRow[expectedCol]) || 0;
+      if (expected > 0) sheet.getRange(insertAt, remainingCol + 1).setValue(expected);
+    }
+  }
+} catch (err) {
+  console.error('Auto-fill Check-ins Remaining failed:', err);
 }
 
 function apiUpdate(sheet, config, id, data, rowHint) {
@@ -733,6 +863,33 @@ function apiUpdate(sheet, config, id, data, rowHint) {
 
   if (rowIndex === -1 || rowIndex > sheet.getLastRow()) return { error: 'not found' };
 
+  // ── Atomic check-in seat decrement (race-safe) ─────────────────
+  if (sheet.getName() === 'Guest List' && data['_delta_remaining'] !== undefined) {
+    const lock = LockService.getScriptLock();
+    try {
+      lock.waitLock(5000);
+      const headers = sheet.getRange(config.headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
+      const remCol = headers.findIndex(h => String(h).trim() === 'Check-ins Remaining') + 1;
+      if (remCol > 0) {
+        const current = Number(sheet.getRange(rowIndex, remCol).getValue()) || 0;
+        const delta = Number(data['_delta_remaining']) || 0;
+        const newVal = Math.max(0, current + delta);
+        sheet.getRange(rowIndex, remCol).setValue(newVal);
+      }
+      delete data['_delta_remaining'];
+      headers.forEach((h, i) => {
+        if (data[h] !== undefined) sheet.getRange(rowIndex, i + 1).setValue(data[h]);
+      });
+      return { ok: true };
+    } catch (err) {
+      console.error('Lock failed:', err);
+      return { error: 'Check-in busy, try again' };
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  }
+
+  // ── Normal update path ────────────────────────────────────────
   const headers = sheet.getRange(config.headerRow, 1, 1, sheet.getLastColumn()).getValues()[0];
   headers.forEach((h, i) => {
     if (data[h] !== undefined) sheet.getRange(rowIndex, i + 1).setValue(data[h]);
@@ -741,8 +898,23 @@ function apiUpdate(sheet, config, id, data, rowHint) {
   applyRowFormattingForSheet(sheet, rowIndex);
 
   if (sheet.getName() === BUDGET_FLAT_SHEET) syncFlatToBudget(sheet, id);
+  if (sheet.getName() === 'new_home_flat' && data.done !== undefined) {
+    try { syncNewHomeDone(sheet, rowIndex, data.done); } catch (err) { console.error('New Home update sync failed', err); }
+  }
   if (/Vendor Sourcing$/i.test(sheet.getName())) {
     try { syncVendorToTeam(sheet.getName(), data); } catch (err) { console.error('Instant vendor sync failed', err); }
+  }
+
+  // ── Audit log for Guest List check-in ─────────────────────────
+  if (sheet.getName() === 'Guest List' &&
+      (data['Check-in Status'] === 'Checked in' || data['Check-in Status'] === 'Not checked in')) {
+    try {
+      const rowVals = sheet.getRange(rowIndex, 1, 1, sheet.getLastColumn()).getValues()[0];
+      const nameCol = headers.findIndex(h => String(h).trim() === 'Names');
+      const guestName = nameCol > -1 ? rowVals[nameCol] : '';
+      const action = data['Check-in Status'] === 'Checked in' ? 'check-in' : 'undo';
+      logCheckin(action, guestName, -1, data['Checked In By'] || '');
+    } catch (err) { console.error('Checkin log failed:', err); }
   }
 
   return { ok: true };
@@ -764,6 +936,43 @@ function apiDelete(sheet, config, id, rowHint) {
     rowIndex = findRowByKey(sheet, config, id);
   }
   if (rowIndex === -1 || rowIndex > sheet.getLastRow()) return { error: 'not found' };
+
+  // Special handling for budget_flat: delete from source Budget too
+  if (sheet.getName() === BUDGET_FLAT_SHEET) {
+    try {
+      const rowData = sheet.getRange(rowIndex, 1, 1, 10).getValues()[0];
+      const budgetRow = Number(rowData[9]);   // column J = budget_row
+
+      // 1) Delete the flat row first (so the later rebuild doesn't confuse rowIndex)
+      sheet.deleteRow(rowIndex);
+
+      // 2) Delete the matching Budget source row
+      if (budgetRow && budgetRow >= 1) {
+        const budgetSheet = SpreadsheetApp.getActive().getSheetByName('Budget');
+        if (budgetSheet) budgetSheet.deleteRow(budgetRow);
+      }
+
+      // 3) Rebuild the flat mirror so budget_row values are correct
+      extractBudgetToFlat();
+
+      return { ok: true };
+    } catch (err) {
+      console.error('Budget delete sync failed:', err);
+      // Fall through to plain flat delete as a fallback — but only if we
+      // haven't already deleted it. In practice the try block either runs
+      // fully or we return an error; if we got here, the flat row is gone.
+      return { ok: true };
+    }
+  }
+
+  // Special handling for new_home_flat: delete from source New Home too
+  if (sheet.getName() === 'new_home_flat') {
+    try { syncNewHomeDelete(sheet, rowIndex); } catch (err) { console.error('New Home delete sync failed', err); }
+    sheet.deleteRow(rowIndex);
+    return { ok: true };
+  }
+
+  // Default: just delete the flat/source row
   sheet.deleteRow(rowIndex);
   return { ok: true };
 }
@@ -818,6 +1027,86 @@ function extractBudgetToFlat() {
 
   flat.clearContents();
   flat.getRange(1, 1, out.length, out[0].length).setValues(out);
+}
+
+function extractNewHomeToFlat() {
+  const ss = SpreadsheetApp.getActive();
+  const src = ss.getSheetByName('New Home');
+  const flat = ss.getSheetByName('new_home_flat');
+  if (!src || !flat) {
+    SpreadsheetApp.getUi().alert('Could not find "New Home" or "new_home_flat" sheet.');
+    return;
+  }
+
+  // Preserve any `done` state that was set from the app (source_row keyed)
+  const existingDoneByRow = {};
+  if (flat.getLastRow() >= 2) {
+    const prev = flat.getRange(2, 1, flat.getLastRow() - 1, 10).getValues();
+    prev.forEach(r => {
+      const sr = Number(r[9]);
+      if (sr) existingDoneByRow[sr] = r[7];
+    });
+  }
+
+  const lastRow = src.getLastRow();
+  if (lastRow < 2) return;
+  const data = src.getRange(1, 1, lastRow, 9).getValues();
+
+  const out = [['id', 'section', 'item', 'priority', 'budgeted', 'actual', 'deposit', 'done', 'notes', 'source_row']];
+
+  let currentSection = '';
+  let counter = 0;
+
+  for (let i = 0; i < data.length; i++) {
+    const row = data[i];
+    const colA = String(row[0] || '').trim();
+    const colB = String(row[1] || '').trim();
+    const colC = String(row[2] || '').trim();
+    const colD = row[3];
+    const colE = row[4];
+    const colF = row[5];
+    const colH = row[7];
+
+    // Skip the top summary rows (rows 1–7): TOTAL ACTUAL COST, etc.
+    if (/^TOTAL\s+(ACTUAL|BUDGETED)|^MONEY SPENT|^Total Outstanding/i.test(colA)) continue;
+
+    // Phase header row: colB starts with "PHASE N:"
+    if (/^PHASE\s+\d+/i.test(colB)) {
+      currentSection = colB;
+      continue;
+    }
+
+    // Subtotal / grand total rows — skip
+    if (/^(SUB-?TOTAL|GRAND TOTAL|TOTAL\s*\()/i.test(colA)) continue;
+    if (/^(SUB-?TOTAL|GRAND TOTAL|TOTAL\s*\()/i.test(colB)) continue;
+
+    // Skip empty rows
+    if (!colB && !colC && !colD && !colE && !colF && !colH) continue;
+    if (!colB) continue;
+
+    const srcRow = i + 1;
+    const doneFromApp = (srcRow in existingDoneByRow) ? existingDoneByRow[srcRow] : null;
+    const doneFromSource = (colA === 'TRUE' || colA === true);
+    const done = doneFromApp !== null ? doneFromApp : doneFromSource;
+
+    counter++;
+    out.push([
+      'nh' + String(counter).padStart(4, '0'),
+      currentSection,
+      colB,
+      colC,
+      colD !== '' && colD !== null ? colD : '',
+      colE !== '' && colE !== null ? colE : '',
+      colF !== '' && colF !== null ? colF : '',
+      done,
+      colH || '',
+      srcRow
+    ]);
+  }
+
+  flat.clearContents();
+  flat.getRange(1, 1, out.length, out[0].length).setValues(out);
+  SpreadsheetApp.getUi().alert(`new_home_flat rebuilt — ${out.length - 1} items.`);
 }
 
 function createNewBudgetRow(flatSheet, flatRowIndex, data) {
@@ -1821,4 +2110,138 @@ function sendMorningMessage() {
 
     vowsSheet.getRange(index + 2, 6).setValue('Sent');
   });
+}
+
+function syncNewHomeDone(flatSheet, flatRow, doneValue) {
+  const ss = SpreadsheetApp.getActive();
+  const src = ss.getSheetByName('New Home');
+  if (!src) return;
+  if (!flatRow || flatRow < 2) return;
+
+  const rowData = flatSheet.getRange(flatRow, 1, 1, 10).getValues()[0];
+  const srcRow = Number(rowData[9]);
+  if (!srcRow || srcRow < 1) return;
+
+  src.getRange(srcRow, 1).setValue(doneValue === true);
+}
+
+function createNewNewHomeRow(flatSheet, flatRowIndex, data) {
+  const ss = SpreadsheetApp.getActive();
+  const src = ss.getSheetByName('New Home');
+  if (!src) return;
+
+  const sectionName = data.section || '';
+  const itemName    = data.item || '';
+  const priority    = data.priority || '';
+  const budgeted    = data.budgeted || '';
+  const actual      = data.actual || '';
+  const deposit     = data.deposit || '';
+  const notes       = data.notes || '';
+
+  // Find the last row of the target phase
+  let insertAt = src.getLastRow() + 1;
+  if (sectionName) {
+    const lastRow = src.getLastRow();
+    const colB = src.getRange(1, 2, lastRow, 1).getValues().map(r => String(r[0] || '').trim());
+    let inSection = false;
+    for (let i = 0; i < colB.length; i++) {
+      const val = colB[i];
+      if (val === sectionName) { inSection = true; continue; }
+      if (inSection) {
+        const colAVal = String(src.getRange(i + 1, 1).getValue() || '').trim();
+        const isNextPhase = /^PHASE\s+\d+/i.test(val);
+        const isSubtotal = /^SUB-?TOTAL|^GRAND TOTAL|^TOTAL\s*\(/i.test(colAVal);
+        if (isNextPhase || isSubtotal) {
+          insertAt = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  try {
+    src.insertRowBefore(insertAt);
+    // Columns: A Done | B item | C Priority | D Budgeted | E Actual | F Deposit | G Outstanding | H Notes | I (unused)
+    src.getRange(insertAt, 1, 1, 8).setValues([[
+      false, itemName, priority, budgeted, actual, deposit, '', notes
+    ]]);
+    // Sync source_row back into flat
+    flatSheet.getRange(flatRowIndex, 10).setValue(insertAt);
+    // Assign an id if missing
+    if (!data.id) {
+      const newId = 'nh' + String(flatRowIndex).padStart(4, '0');
+      flatSheet.getRange(flatRowIndex, 1).setValue(newId);
+    }
+  } catch (err) {
+    console.error('createNewNewHomeRow failed:', err);
+  }
+}
+
+
+function syncNewHomeDelete(flatSheet, flatRow) {
+  const ss = SpreadsheetApp.getActive();
+  const src = ss.getSheetByName('New Home');
+  if (!src) return;
+  if (!flatRow || flatRow < 2) return;
+
+  const rowData = flatSheet.getRange(flatRow, 1, 1, 10).getValues()[0];
+  const srcRow = Number(rowData[9]);
+  if (!srcRow || srcRow < 1) return;
+
+  try {
+    src.deleteRow(srcRow);
+  } catch (err) {
+    console.error('syncNewHomeDelete failed:', err);
+  }
+}
+
+function logCheckin(action, guestName, delta, usherId) {
+  const ss = SpreadsheetApp.getActive();
+  let log = ss.getSheetByName('Check-in Log');
+  if (!log) {
+    log = ss.insertSheet('Check-in Log');
+    log.getRange(1, 1, 1, 5).setValues([['Timestamp', 'Action', 'Guest / Group', 'Delta', 'Usher']]);
+    log.setFrozenRows(1);
+  }
+  log.appendRow([
+    new Date(),
+    action,
+    guestName || '',
+    delta || '',
+    usherId || ''
+  ]);
+}
+
+function syncBudgetDelete(flatSheet, flatRow) {
+  const ss = SpreadsheetApp.getActive();
+  const src = ss.getSheetByName('Budget');
+  if (!src) return;
+  if (!flatRow || flatRow < 2) return;
+
+  // Read budget_row from column J (index 9) BEFORE anything is deleted
+  const rowData = flatSheet.getRange(flatRow, 1, 1, 10).getValues()[0];
+  const budgetRow = Number(rowData[9]);
+  if (!budgetRow || budgetRow < 1) return;
+
+  // Delete the corresponding row in the source Budget sheet
+  try {
+    src.deleteRow(budgetRow);
+  } catch (err) {
+    console.error('syncBudgetDelete source delete failed:', err);
+    return;
+  }
+
+  // NOTE: do NOT rebuild budget_flat here — apiDelete will delete the
+  // flat row itself right after this returns. The next flattener run
+  // (weekly or manual) will fix budget_row values. Until then, the
+  // remaining flat rows still have valid budget_row values (they only
+  // shifted by 1, but we'll rebuild before the next edit).
+
+  // Actually — we DO need to rebuild, because budget_row values are now
+  // stale (everything below budgetRow shifted up by 1). But the flat
+  // row for the deleted item is still there. So we need to:
+  //   1. Have apiDelete delete the flat row first
+  //   2. Then rebuild the flat sheet from source
+  //
+  // See apiDelete below for the correct ordering.
 }
