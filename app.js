@@ -617,219 +617,6 @@ async function render() {
 // VIEW: Check-in (new)
 // ============================================================
 
-function renderCheckinRow(g) {
-  const checked = String(g['Check-in Status'] || '').trim() === 'Checked in';
-  const name = escapeHtml(g['Names'] || '(unnamed)');
-  const code = escapeHtml(g['Check-in Code'] || '');
-  const time = g['Check-in Time'] ? formatCheckinTime(g['Check-in Time']) : '';
-
-  return `
-    <div class="checkin-row ${checked ? 'checked' : ''}"
-         data-name="${escapeHtml(g['Names'] || '')}"
-         data-code="${code}">
-      <span class="checkin-name">
-        ${name}
-        ${code ? `<small class="checkin-code">${code}</small>` : ''}
-        ${time ? `<small class="checkin-time">${time}</small>` : ''}
-      </span>
-      ${checked
-      ? `<span class="checkin-done">✓ Checked in</span>
-           <button class="btn-undo-small" onclick="undoCheckInIndividual(${g._row})" title="Undo">↺</button>`
-      : `<button class="btn-checkin" onclick="checkInIndividual(${g._row})">✓ Check in</button>`
-    }
-    </div>
-  `;
-}
-
-function renderGroupRow(g) {
-  const total = Number(g['Number to expect'] || 0);
-  const rawRemaining = g['Check-ins Remaining'];
-  const remaining = (rawRemaining === '' || rawRemaining == null)
-    ? total
-    : Number(rawRemaining);
-  const checkedIn = Math.max(0, total - remaining);
-  const full = remaining <= 0 && total > 0;
-  const label = escapeHtml(g['Group Name'] || '(group)');
-  const code = escapeHtml(g['Check-in Code'] || '');
-
-  return `
-    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
-         data-name="${escapeHtml(g['Group Name'] || '')}"
-         data-code="${code}">
-      <span class="checkin-name">
-        ${label}
-        ${code ? `<small class="checkin-code">${code}</small>` : ''}
-        <small>(${checkedIn} / ${total} checked in)</small>
-      </span>
-      <span class="checkin-actions">
-        ${full
-      ? `<span class="checkin-full">FULL</span>`
-      : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+ Check in</button>`
-    }
-        ${checkedIn > 0
-      ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo one">−1</button>`
-      : ''
-    }
-      </span>
-    </div>
-  `;
-}
-
-
-function renderGroupRow(g) {
-  const total = Number(g['Number to expect'] || 0);
-  const rawRemaining = g['Check-ins Remaining'];
-  const remaining = (rawRemaining === '' || rawRemaining == null)
-    ? total
-    : Number(rawRemaining);
-  const checkedIn = Math.max(0, total - remaining);
-  const full = remaining <= 0 && total > 0;
-  const label = escapeHtml(g['Group Name'] || '(group)');
-
-  return `
-    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
-         data-name="${escapeHtml(g['Group Name'] || '')}">
-      <span class="checkin-name">
-        ${label}
-        <small>(${checkedIn} / ${total} checked in)</small>
-      </span>
-      <span class="checkin-actions">
-        ${full
-      ? `<span class="checkin-full">FULL</span>`
-      : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+1 Check in</button>`
-    }
-        ${checkedIn > 0
-      ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo last check-in">−1</button>`
-      : ''
-    }
-      </span>
-    </div>
-  `;
-}
-
-function formatCheckinTime(raw) {
-  try {
-    const d = new Date(raw);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  } catch (e) { return ''; }
-}
-
-async function checkInIndividual(row) {
-  try {
-    const res = await apiWriteWithQueue('update', 'Guest List', {
-      'Check-in Status': 'Checked in',
-      'Check-in Time': new Date().toISOString(),
-      'Checked In By': getUsherId()
-    }, String(row), row);
-    if (res.error) { toast('Check-in failed: ' + res.error); return; }
-    refreshCheckin();
-  } catch (err) {
-    toast('Check-in failed: ' + err.message);
-  }
-}
-
-async function undoCheckInIndividual(row) {
-  try {
-    const res = await apiWriteWithQueue('update', 'Guest List', {
-      'Check-in Status': 'Not checked in',
-      'Check-in Time': '',
-      'Checked In By': ''
-    }, String(row), row);
-    if (res.error) { toast('Undo failed: ' + res.error); return; }
-    toast('Check-in undone');
-    refreshCheckin();
-  } catch (err) {
-    toast('Undo failed: ' + err.message);
-  }
-}
-
-async function checkInGroup(row) {
-  try {
-    const res = await apiGetRows('Guest List', true);
-    const g = (res.rows || []).find(r => r._row === row);
-    if (!g) return;
-
-    const total = Number(g['Number to expect'] || 0);
-    const rawRemaining = g['Check-ins Remaining'];
-    const remaining = (rawRemaining === '' || rawRemaining == null)
-      ? total
-      : Number(rawRemaining);
-
-    if (remaining <= 0) {
-      toast('This group is full');
-      return;
-    }
-
-    const input = window.prompt(
-      `${g['Group Name']}: how many arrived? (${remaining} remaining)`,
-      remaining >= 5 ? '' : '1'
-    );
-    if (input === null) return;   // cancelled
-    const n = Math.max(1, Math.min(remaining, Number(input) || 1));
-
-    const res2 = await apiWriteWithQueue('update', 'Guest List', {
-      '_delta_remaining': -n,
-      'Check-in Time': new Date().toISOString(),
-      'Checked In By': getUsherId()
-    }, String(row), row);
-
-    if (res2.error) {
-      toast('Check-in failed: ' + res2.error);
-      return;
-    }
-    toast(`Checked in ${n} from ${g['Group Name']}`);
-    refreshCheckin();
-  } catch (err) {
-    toast('Check-in failed: ' + err.message);
-  }
-}
-
-
-async function undoCheckInGroup(row) {
-  try {
-    const res = await apiGetRows('Guest List', true);
-    const g = (res.rows || []).find(r => r._row === row);
-    if (!g) return;
-
-    const total = Number(g['Number to expect'] || 0);
-    const rawRemaining = g['Check-ins Remaining'];
-    const remaining = (rawRemaining === '' || rawRemaining == null)
-      ? total
-      : Number(rawRemaining);
-
-    if (remaining >= total) return;
-
-    const res2 = await apiWriteWithQueue('update', 'Guest List', {
-      '_delta_remaining': 1
-    }, String(row), row);
-
-    if (res2.error) {
-      toast('Undo failed: ' + res2.error);
-      return;
-    }
-    toast('Undone');
-    refreshCheckin();
-  } catch (err) {
-    toast('Undo failed: ' + err.message);
-  }
-}
-
-function filterCheckin(query) {
-  const q = String(query || '').toLowerCase().trim();
-  document.querySelectorAll('.checkin-row').forEach(el => {
-    const name = (el.dataset.name || '').toLowerCase();
-    const code = (el.dataset.code || '').toLowerCase();
-    const match = !q || name.includes(q) || code.includes(q);
-    el.style.display = match ? '' : 'none';
-  });
-}
-
-function refreshCheckin() {
-  if (state.data && state.data['Guest List']) delete state.data['Guest List'];
-  if (state.dataTime) delete state.dataTime['Guest List'];
-  render();
-}
 
 function getUsherId() {
   let id = localStorage.getItem('usher_id');
@@ -3896,6 +3683,270 @@ function initMenuToggle() {
       backdrop.classList.remove('show');
     }
   });
+}
+
+// ============================================================
+// CHECK-IN VIEW
+// ============================================================
+
+async function renderCheckin() {
+  setStatus('Loading check-in…');
+  try {
+    const res = await apiGetRows('Guest List');
+    if (res.error) throw new Error(res.error);
+    const all = res.rows || [];
+
+    const guests = all.filter(r => {
+      const resp = String(r['Guest Response'] || '').trim();
+      return resp === 'Coming' || resp === 'Attended';
+    });
+
+    const groups = guests.filter(r => String(r['Group Name'] || '').trim() !== '');
+    const individuals = guests.filter(r => String(r['Group Name'] || '').trim() === '');
+
+    const individualsCheckedIn = individuals.filter(r =>
+      String(r['Check-in Status'] || '').trim() === 'Checked in'
+    ).length;
+
+    let groupCheckedIn = 0;
+    let groupTotal = 0;
+    groups.forEach(g => {
+      const total = Number(g['Number to expect'] || 0);
+      const rawRemaining = g['Check-ins Remaining'];
+      const remaining = (rawRemaining === '' || rawRemaining == null)
+        ? total
+        : Number(rawRemaining);
+      groupTotal += total;
+      groupCheckedIn += Math.max(0, total - remaining);
+    });
+
+    const totalCheckedIn = individualsCheckedIn + groupCheckedIn;
+    const totalExpected = individuals.length + groupTotal;
+
+    $('#view').innerHTML = `
+      <div class="checkin-header">
+        <div class="checkin-stats">
+          <span class="checkin-stat">
+            <strong>${totalCheckedIn}</strong> / ${totalExpected} checked in
+          </span>
+          <div class="checkin-header-actions">
+            <button class="btn" onclick="showWalkInDialog()">+ Walk-in</button>
+            <button class="btn-refresh-checkin" onclick="refreshCheckin()">↻ Refresh</button>
+          </div>
+        </div>
+        <input type="search"
+               id="checkin-search"
+               class="checkin-search"
+               placeholder="Search by name or code…"
+               oninput="filterCheckin(this.value)"
+               autocomplete="off">
+      </div>
+
+      <div class="checkin-section">
+        <h2>Individuals <small>(${individualsCheckedIn} / ${individuals.length})</small></h2>
+        <div class="checkin-list">
+          ${individuals.length === 0
+        ? '<p class="checkin-empty">No individuals marked Coming yet.</p>'
+        : individuals.map(renderCheckinRow).join('')}
+        </div>
+      </div>
+
+      <div class="checkin-section">
+        <h2>Groups <small>(${groupCheckedIn} / ${groupTotal})</small></h2>
+        <div class="checkin-list">
+          ${groups.length === 0
+        ? '<p class="checkin-empty">No group invites yet.</p>'
+        : groups.map(renderGroupRow).join('')}
+        </div>
+      </div>
+    `;
+
+    setStatus('Synced ' + new Date().toLocaleTimeString());
+  } catch (err) {
+    setStatus('Failed');
+    toast(err.message);
+  }
+}
+
+function renderCheckinRow(g) {
+  const checked = String(g['Check-in Status'] || '').trim() === 'Checked in';
+  const name = escapeHtml(g['Names'] || '(unnamed)');
+  const code = escapeHtml(g['Check-in Code'] || '');
+  const time = g['Check-in Time'] ? formatCheckinTime(g['Check-in Time']) : '';
+
+  return `
+    <div class="checkin-row ${checked ? 'checked' : ''}"
+         data-name="${escapeHtml(g['Names'] || '')}"
+         data-code="${code}">
+      <span class="checkin-name">
+        ${name}
+        ${code ? `<small class="checkin-code">${code}</small>` : ''}
+        ${time ? `<small class="checkin-time">${time}</small>` : ''}
+      </span>
+      ${checked
+      ? `<span class="checkin-done">✓ Checked in</span>
+           <button class="btn-undo-small" onclick="undoCheckInIndividual(${g._row})" title="Undo check-in">↺</button>`
+      : `<button class="btn-checkin" onclick="checkInIndividual(${g._row})">✓ Check in</button>`
+    }
+    </div>
+  `;
+}
+
+function renderGroupRow(g) {
+  const total = Number(g['Number to expect'] || 0);
+  const rawRemaining = g['Check-ins Remaining'];
+  const remaining = (rawRemaining === '' || rawRemaining == null)
+    ? total
+    : Number(rawRemaining);
+  const checkedIn = Math.max(0, total - remaining);
+  const full = remaining <= 0 && total > 0;
+  const label = escapeHtml(g['Group Name'] || '(group)');
+  const code = escapeHtml(g['Check-in Code'] || '');
+
+  return `
+    <div class="checkin-row ${full ? 'full' : ''} ${checkedIn > 0 && !full ? 'partial' : ''}"
+         data-name="${escapeHtml(g['Group Name'] || '')}"
+         data-code="${code}">
+      <span class="checkin-name">
+        ${label}
+        ${code ? `<small class="checkin-code">${code}</small>` : ''}
+        <small>(${checkedIn} / ${total} checked in)</small>
+      </span>
+      <span class="checkin-actions">
+        ${full
+      ? `<span class="checkin-full">FULL</span>`
+      : `<button class="btn-checkin" onclick="checkInGroup(${g._row})">+ Check in</button>`
+    }
+        ${checkedIn > 0
+      ? `<button class="btn-undo" onclick="undoCheckInGroup(${g._row})" title="Undo one">−1</button>`
+      : ''
+    }
+      </span>
+    </div>
+  `;
+}
+
+function formatCheckinTime(raw) {
+  try {
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return ''; }
+}
+
+async function checkInIndividual(row) {
+  try {
+    const res = await apiWriteWithQueue('update', 'Guest List', {
+      'Check-in Status': 'Checked in',
+      'Check-in Time': new Date().toISOString(),
+      'Checked In By': getUsherId()
+    }, String(row), row);
+    if (res.error) { toast('Check-in failed: ' + res.error); return; }
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function checkInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const total = Number(g['Number to expect'] || 0);
+    const rawRemaining = g['Check-ins Remaining'];
+    const remaining = (rawRemaining === '' || rawRemaining == null)
+      ? total
+      : Number(rawRemaining);
+
+    if (remaining <= 0) {
+      toast('This group is full');
+      return;
+    }
+
+    const input = window.prompt(
+      `${g['Group Name']}: how many arrived? (${remaining} remaining)`,
+      remaining >= 5 ? '' : '1'
+    );
+    if (input === null) return;
+    const n = Math.max(1, Math.min(remaining, Number(input) || 1));
+
+    const res2 = await apiWriteWithQueue('update', 'Guest List', {
+      '_delta_remaining': -n,
+      'Check-in Time': new Date().toISOString(),
+      'Checked In By': getUsherId()
+    }, String(row), row);
+
+    if (res2.error) {
+      toast('Check-in failed: ' + res2.error);
+      return;
+    }
+    toast(`Checked in ${n} from ${g['Group Name']}`);
+    refreshCheckin();
+  } catch (err) {
+    toast('Check-in failed: ' + err.message);
+  }
+}
+
+async function undoCheckInGroup(row) {
+  try {
+    const res = await apiGetRows('Guest List', true);
+    const g = (res.rows || []).find(r => r._row === row);
+    if (!g) return;
+
+    const total = Number(g['Number to expect'] || 0);
+    const rawRemaining = g['Check-ins Remaining'];
+    const remaining = (rawRemaining === '' || rawRemaining == null)
+      ? total
+      : Number(rawRemaining);
+
+    if (remaining >= total) return;
+
+    const res2 = await apiWriteWithQueue('update', 'Guest List', {
+      '_delta_remaining': 1
+    }, String(row), row);
+
+    if (res2.error) {
+      toast('Undo failed: ' + res2.error);
+      return;
+    }
+    toast('Undone');
+    refreshCheckin();
+  } catch (err) {
+    toast('Undo failed: ' + err.message);
+  }
+}
+
+async function undoCheckInIndividual(row) {
+  try {
+    const res = await apiWriteWithQueue('update', 'Guest List', {
+      'Check-in Status': 'Not checked in',
+      'Check-in Time': '',
+      'Checked In By': ''
+    }, String(row), row);
+    if (res.error) { toast('Undo failed: ' + res.error); return; }
+    toast('Check-in undone');
+    refreshCheckin();
+  } catch (err) {
+    toast('Undo failed: ' + err.message);
+  }
+}
+
+function filterCheckin(query) {
+  const q = String(query || '').toLowerCase().trim();
+  document.querySelectorAll('.checkin-row').forEach(el => {
+    const name = (el.dataset.name || '').toLowerCase();
+    const code = (el.dataset.code || '').toLowerCase();
+    const match = !q || name.includes(q) || code.includes(q);
+    el.style.display = match ? '' : 'none';
+  });
+}
+
+function refreshCheckin() {
+  if (state.data && state.data['Guest List']) delete state.data['Guest List'];
+  if (state.dataTime) delete state.dataTime['Guest List'];
+  render();
 }
 
 // ============================================================
